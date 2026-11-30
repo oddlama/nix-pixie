@@ -54,6 +54,7 @@ we build on them.
 | The check after the install also at the EUI-64 link-local addresses of the target's MACs, on the links shared with it; all addresses asked at once | done | unit tests |
 | Disk keys kept in RAM for the hooks after `install` (`diskKeys`), overwritten and removed at `finish` | done | `checks.vm-install-luks-scripted` (a hook adds a passphrase with the kept key), unit tests of the wipe |
 | Store copies over another network than the session's (`--bulk-via auto\|ADDR`): a bulk endpoint bound to that address alone, falling back to the session | done in VMs; not yet over a board's USB and Ethernet | `checks.vm-bulk` (to the other network, auto, a wrong address, the network cut midway) |
+| Host keys and hooks' files refused where the installed system's mounts would hide them (bind mounts from `fileSystems`, `systemd.mounts`, a systemd initrd's mounts below `/sysroot`) or lose them (a tmpfs), with the path to use instead | done; impermanence's single `files` (links or mounts from services) aren't seen | unit tests of the placement; the mounts evaluated from a configuration with impermanence's mounts by hand |
 
 ## Goal
 
@@ -521,7 +522,9 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
     to `hostKey.publicKeyPath` (`git add`) before the configuration is
     evaluated. The key goes to the first ed25519 path in the configuration's
     `services.openssh.hostKeys` (so impermanence setups work), 0600, right
-    before `nixos-install`. Rekeying hooks come with the hooks interface.
+    before `nixos-install`; refused before erasing if the installed system
+    would bind-mount another directory over it or keep it in memory.
+    Rekeying hooks come with the hooks interface.
 - **Preflight (fail before wiping):**
   - `hostPlatform.system` of the config == target arch (implemented)
   - no other disk carries partition labels or pool names the layout creates

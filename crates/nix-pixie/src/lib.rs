@@ -38,6 +38,7 @@ pub mod net;
 pub mod nix;
 pub mod nixlog;
 pub mod nixos;
+pub mod persist;
 pub mod plan;
 pub mod preflight;
 pub mod probe;

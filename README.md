@@ -376,9 +376,13 @@ nix-pixie can settle the key before anything is built:
   like any NixOS does.
 
 In all cases the key ends up where your configuration's
-`services.openssh.hostKeys` says, so impermanence setups work. After the
-reboot, the controller compares what the machine presents over SSH with what
-was installed. With `none` it can only tell you the new key.
+`services.openssh.hostKeys` says. With impermanence, name the path on the
+persistent filesystem there (`/persist/etc/ssh/ssh_host_ed25519_key`): a path
+the installed system bind-mounts another directory over, or keeps in memory
+(a tmpfs root), is refused before anything is erased, since the key written
+there would be hidden or gone at the first boot. After the reboot, the
+controller compares what the machine presents over SSH with what was
+installed. With `none` it can only tell you the new key.
 
 With [agenix-rekey](https://github.com/oddlama/agenix-rekey), this works by having
 a hook that rekeys after the key was pulled and before the build:
@@ -469,7 +473,12 @@ attached, so it can ask for a YubiKey touch.
   the target's inventory, the pulled host key, the chosen disks, the built
   system, the install's `id`, and the `outputs` of earlier hooks.
 - **`$PIXIE_OUT/files/<path>`** is copied to `<path>` on the installed system,
-  owned by root and with the mode you gave it.
+  owned by root and with the mode you gave it. Paths the installed system
+  bind-mounts another directory over (impermanence's `directories`) or keeps
+  in memory are refused, with the path to write instead: the file would be
+  hidden or gone at the first boot. Single files that impermanence links or
+  mounts from a service of its own (its `files`) can't be told apart, so
+  write those to the persistent path yourself.
 - **`$PIXIE_OUT/files.json`** gives files a mode and an owner, and creates
   directories: `{ "/var/lib/sbctl": { "mode": "0700" }, "/var/lib/foo/id":
   { "user": "foo", "group": 0 } }`. Users and groups are numbers, or names,

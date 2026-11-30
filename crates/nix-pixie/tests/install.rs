@@ -79,6 +79,7 @@ fn a_rebuild_compares_against_the_disks_as_pinned() {
             host_key_path: None,
             after_key_preparation: false,
         },
+        mounts: vec![],
     };
     let choices = [Choice {
         name: "main".into(),

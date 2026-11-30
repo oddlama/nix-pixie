@@ -30,11 +30,12 @@ use crate::hostkey::{self, PublicKey};
 use crate::link::Link;
 use crate::metadata::{self, BootCheck, HostKeyMode, Machine, Metadata};
 use crate::net::{self, Relays, Route, sanitise};
+use crate::persist;
 use crate::plan::{self, Choice, Resolution};
 use crate::preflight;
 use crate::push;
 use crate::secrets;
-use crate::system::{Boot, Built, Configuration, Disko, Facts, Ssh};
+use crate::system::{Boot, Built, Configuration, Disko, Facts, Mount, Ssh};
 use crate::target::Target;
 use crate::ui;
 
@@ -746,6 +747,8 @@ struct Plan {
     disko: Disko,
     boot: Boot,
     ssh: Ssh,
+    /// The installed system's mounts, for where hooks' files may go.
+    mounts: Vec<Mount>,
     /// Pull mode: the generated key, and where the installed system wants it.
     host_key: Option<(PublicKey, String)>,
     /// Passphrases disko reads from files while formatting.
@@ -854,6 +857,7 @@ async fn prepare(
         disko,
         boot: facts.boot,
         ssh: facts.ssh,
+        mounts: facts.mounts,
         host_key,
         key_files,
         hooks,
@@ -947,7 +951,7 @@ async fn check_unchanged(configuration: &Configuration, planned: &Facts) -> Resu
     if configuration.facts().await? != *planned {
         bail!(
             "nixosConfigurations.{} changed in what the install was planned for (its disks, \
-             boot loader, platform or SSH server); pair again to start over",
+             mounts, boot loader, platform or SSH server); pair again to start over",
             configuration.name()
         );
     }
@@ -993,6 +997,9 @@ async fn evaluate(
         &machine.configuration,
     )?;
     let host_key = host_key_path(pulled, &facts, &machine.configuration)?;
+    if let Some((_, path)) = &host_key {
+        persist::check_host_key(&facts.mounts, path, &machine.configuration)?;
+    }
     let disko = facts
         .disko
         .clone()
@@ -1077,6 +1084,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
         disko,
         boot,
         ssh,
+        mounts,
         host_key,
         key_files,
         mut hooks,
@@ -1091,18 +1099,18 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     hooks.context.root = Some(root.clone());
     hooks.context.disk_keys = (!key_paths.is_empty()).then_some(key_paths);
     hooks_after(&mut hooks, Step::Format, link, None).await?;
-    place_files(link, &root, &mut hooks).await?;
+    place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
 
     let bulk = bulk::open(link).await?;
     let (fstype, copied) = send_system(link, &root, &built.toplevel).await?;
     hooks_after(&mut hooks, Step::Copy, link, None).await?;
-    place_files(link, &root, &mut hooks).await?;
+    place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
     let step = ui::start("install");
     let (expected, key_path) = host_key.unzip();
     install_system(link, &root, &built.toplevel, key_path).await?;
     step.done("");
     hooks_after(&mut hooks, Step::Install, link, Some(&root)).await?;
-    place_files(link, &root, &mut hooks).await?;
+    place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
 
     let mut report = report(
         link,
@@ -1383,12 +1391,24 @@ fn report(
     Ok(report)
 }
 
-/// Puts the files hooks wrote so far into the installed system.
-async fn place_files(link: &Link, root: &str, hooks: &mut hooks::Runner) -> Result<()> {
+/// Puts the files hooks wrote so far into the installed system, unless
+/// its `mounts` would hide or lose one.
+async fn place_files(
+    link: &Link,
+    root: &str,
+    hooks: &mut hooks::Runner,
+    mounts: &[Mount],
+    configuration: &str,
+) -> Result<()> {
     let files = hooks.take_files();
     if files.is_empty() {
         return Ok(());
     }
+    persist::check_files(
+        mounts,
+        files.iter().map(|file| file.path.as_str()),
+        configuration,
+    )?;
     info!(
         files = files.len(),
         "putting the hooks' files into the installed system"

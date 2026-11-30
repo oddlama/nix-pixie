@@ -95,6 +95,41 @@ const FACTS: &str = r#"config: {
           else config.systemd.services.sshd or { };
       in builtins.elem "prepare-sb-auto-enroll.service" (unit.after or [ ]);
   };
+  # Every mount of the installed system, for where what the install writes
+  # ends up once it boots. Mounts of a systemd initrd below /sysroot are
+  # the system's own.
+  mounts =
+    let
+      fromSysroot = path:
+        if path == "/sysroot" then "/"
+        else if builtins.substring 0 9 path == "/sysroot/"
+        then builtins.substring 8 (builtins.stringLength path) path
+        else null;
+      fileSystem = fs: {
+        inherit (fs) mountPoint fsType options;
+        source = fs.device;
+      };
+      unit = m: {
+        mountPoint = m.where;
+        source = m.what;
+        fsType = m.type;
+        options = builtins.filter (o: builtins.isString o && o != "") (builtins.split "," m.options);
+      };
+      # The initrd's own directories bound into the system (its /run) are
+      # in memory, and boot.specialFileSystems has them already.
+      initrd = m:
+        let
+          where = fromSysroot m.where;
+          what = fromSysroot m.what;
+          bind = builtins.match "(.*,)?r?bind(,.*)?" m.options != null;
+        in
+        if where == null || (bind && what == null) then [ ]
+        else [ (unit m // { mountPoint = where; source = if what == null then m.what else what; }) ];
+    in
+    map fileSystem (builtins.attrValues config.fileSystems)
+    ++ map fileSystem (builtins.attrValues config.boot.specialFileSystems)
+    ++ map unit config.systemd.mounts
+    ++ builtins.concatMap initrd config.boot.initrd.systemd.mounts;
 }"#;
 
 /// `nixosConfigurations.<name>` of a flake.
@@ -113,6 +148,30 @@ pub struct Facts {
     pub disko: Option<Disko>,
     pub boot: Boot,
     pub ssh: Ssh,
+    /// Every mount of the installed system (see [`crate::persist`]).
+    pub mounts: Vec<Mount>,
+}
+
+/// A mount of the installed system, from its `fileSystems`,
+/// `boot.specialFileSystems`, `systemd.mounts`, or a systemd initrd's
+/// `boot.initrd.systemd.mounts` below `/sysroot` (with that taken off).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mount {
+    pub mount_point: String,
+    /// The device, or for a bind mount the directory shown at the mount
+    /// point. `None` where the configuration names none (a tmpfs).
+    pub source: Option<String>,
+    /// `none` for most bind mounts, `""` where a unit leaves it to mount(8).
+    pub fs_type: String,
+    pub options: Vec<String>,
+}
+
+impl Mount {
+    /// Shows another directory at the mount point.
+    pub fn is_bind(&self) -> bool {
+        self.options.iter().any(|o| o == "bind" || o == "rbind")
+    }
 }
 
 /// The configuration's boot loaders, as far as the firmware matters.
