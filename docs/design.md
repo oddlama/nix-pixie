@@ -915,7 +915,7 @@ the repository, at points of the install.
 - **Ordering: a DAG, not phases.** `after` and `before` name other hooks or
   the install's own steps, which are nodes of the same graph in their fixed
   order: `approve`, `facter`, `host-key`, `disks`, `build`, `format`,
-  `copy`, `install`, `finish`, `boot`. So `after = [ "host-key" ]; before =
+  `copy`, `install`, `secure-boot`, `finish`, `boot`. So `after = [ "host-key" ]; before =
   [ "build" ]` places a hook between the two, and hooks can order each
   other. Every hook comes after `approve` (it needs an approved target) and
   runs as early as its constraints allow; ties go by name. Unknown names,
@@ -956,7 +956,9 @@ the repository, at points of the install.
     root is mounted; after `finish` there is no target any more, and
     producing files is an error.
     The agent refuses paths that leave the root, also through symlinked
-    directories inside it (NixOS's `/etc/static`).
+    directories inside it (NixOS's `/etc/static`); the controller refuses
+    paths the installed system's mounts would hide (bind mounts) or lose
+    (a tmpfs), naming the path to write instead.
   - Both live in a private directory, removed after each run.
   - A non-zero exit asks the operator whether to run the hook again, with
     fresh outputs (a mistyped PIN, a YubiKey that timed out); without a
@@ -965,7 +967,7 @@ the repository, at points of the install.
     fixed in another terminal while the target waits. Before building again
     the controller evaluates the configuration's facts anew and refuses if
     anything the install was planned with changed (disks, with the pins
-    recorded since; boot loader; platform; SSH server). The JSON result lists every hook,
+    recorded since; mounts; boot loader; platform; SSH server). The JSON result lists every hook,
     its step and whether it ran (`--then stay` and systems without sshd
     never reach `finish`/`boot`).
 - **Secret hygiene:** hook output never goes through a Nix build (which
