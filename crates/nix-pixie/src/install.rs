@@ -586,11 +586,17 @@ fn boot_notice(check: &Check, args: &InstallArgs) -> Vec<String> {
         format!("{} reboots into the installed system.", check.machine)
     }];
     if check.encrypted {
-        lines.push(
+        // Whether unlocking needs anyone (TPM2, key files, a unit of its own
+        // may not) can't be told from here.
+        lines.push(if check.enrolls_keys == Some(true) {
+            "Its disks are encrypted: it may ask for the passphrase on its console on each \
+             of the two boots; type it there."
+                .into()
+        } else {
             "Its disks are encrypted: it may ask for the passphrase on its console while \
              booting; type it there."
-                .into(),
-        );
+                .into()
+        });
     }
     match check.enrolls_keys {
         Some(true) => lines.push(
