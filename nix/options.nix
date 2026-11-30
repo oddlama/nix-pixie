@@ -11,7 +11,7 @@ let
 
   # The install's own steps, in order. Hooks are ordered against them (and
   # each other); the controller checks the names (`crates/nix-pixie/src/hooks.rs`).
-  steps = "`approve`, `facter`, `host-key`, `disks`, `build`, `format`, `copy`, `install`, `finish`, `boot`";
+  steps = "`approve`, `facter`, `host-key`, `disks`, `build`, `format`, `copy`, `install`, `secure-boot`, `finish`, `boot`";
 
   hookModule = {
     options = {
@@ -330,6 +330,37 @@ let
             `boot`, which wait for it their own way (a status line on a
             serial port, say) and may report the host key they saw in
             `$PIXIE_OUT/seen-host-key`; or not at all.
+          '';
+        };
+
+        secureBoot.prepareKeys = mkOption {
+          type = types.enum [
+            "install"
+            "first-boot"
+          ];
+          default = "install";
+          description = ''
+            For configurations that enroll lanzaboote's Secure Boot keys by
+            themselves (`boot.lanzaboote.autoEnrollKeys`): when lanzaboote's
+            units make the keys (`autoGenerateKeys`, unless a hook put them
+            there) and stage them on the ESP.
+
+            `install`: during the install, inside the installed system, after
+            the boot loader (step `secure-boot`). The keys never leave the
+            target. systemd-boot enrolls them on the first boot and restarts
+            once before Linux starts, so the installed system starts with
+            Secure Boot on from its first boot, and asks for a disk's
+            passphrase or PIN only from a verified initrd. That needs
+            `boot.lanzaboote.pkiBundle` on a filesystem the install writes
+            to: a path the installed system bind-mounts another directory
+            over, or keeps in memory, is refused before anything is erased.
+
+            `first-boot`: the installed system's first boot does it, as
+            lanzaboote alone would, and reboots for systemd-boot to enroll
+            them (`autoEnrollKeys.autoReboot`). Until then it runs without
+            Secure Boot. Unlike `install`, the firmware keeps no keys before
+            Linux has started once, so an unsigned installer still boots if
+            that first boot fails.
           '';
         };
 

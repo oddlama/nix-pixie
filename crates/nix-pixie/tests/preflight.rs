@@ -7,9 +7,9 @@
     reason = "tests fail by panicking"
 )]
 
-use nix_pixie::metadata::BootCheck;
-use nix_pixie::preflight::{check_boot, check_boot_check};
-use nix_pixie::system::{Boot, Ssh};
+use nix_pixie::metadata::{BootCheck, PrepareKeys};
+use nix_pixie::preflight::{check_boot, check_boot_check, check_staging};
+use nix_pixie::system::{Boot, Mount, Ssh};
 use nix_pixie_proto::inventory::Firmware;
 
 const BIOS: Firmware = Firmware {
@@ -139,26 +139,126 @@ fn a_first_boot_that_reboots_to_enroll_must_not_answer_ssh() {
         enroll_reboots: true,
         ..Boot::default()
     };
+    let check = |boot: &Boot, ssh: &Ssh, by: BootCheck| {
+        check_boot_check(boot, ssh, by, PrepareKeys::FirstBoot, "web1")
+    };
     let err = format!(
         "{:#}",
-        check_boot_check(&reboots, &ssh(false), BootCheck::Ssh, "web1").unwrap_err()
+        check(&reboots, &ssh(false), BootCheck::Ssh).unwrap_err()
     );
     assert!(err.contains("nixosModules.default"), "{err}");
     assert!(err.contains("autoReboot"), "{err}");
 
     // The SSH server waits for the keys; or nothing looks at it; or the first
     // boot doesn't reboot (the keys are enrolled on the next, whenever).
-    assert!(check_boot_check(&reboots, &ssh(true), BootCheck::Ssh, "web1").is_ok());
-    assert!(check_boot_check(&reboots, &ssh(false), BootCheck::Hooks, "web1").is_ok());
-    assert!(check_boot_check(&reboots, &ssh(false), BootCheck::Nothing, "web1").is_ok());
+    assert!(check(&reboots, &ssh(true), BootCheck::Ssh).is_ok());
+    assert!(check(&reboots, &ssh(false), BootCheck::Hooks).is_ok());
+    assert!(check(&reboots, &ssh(false), BootCheck::Nothing).is_ok());
     let without_ssh = Ssh {
         enable: false,
         ..ssh(false)
     };
-    assert!(check_boot_check(&reboots, &without_ssh, BootCheck::Ssh, "web1").is_ok());
+    assert!(check(&reboots, &without_ssh, BootCheck::Ssh).is_ok());
     let no_reboot = Boot {
         enroll_reboots: false,
         ..reboots.clone()
     };
-    assert!(check_boot_check(&no_reboot, &ssh(false), BootCheck::Ssh, "web1").is_ok());
+    assert!(check(&no_reboot, &ssh(false), BootCheck::Ssh).is_ok());
+}
+
+#[test]
+fn keys_staged_during_the_install_leave_the_first_boot_nothing_to_reboot_for() {
+    let reboots = Boot {
+        lanzaboote: true,
+        enroll_keys: true,
+        enroll_reboots: true,
+        ..Boot::default()
+    };
+    assert!(
+        check_boot_check(
+            &reboots,
+            &ssh(false),
+            BootCheck::Ssh,
+            PrepareKeys::Install,
+            "web1"
+        )
+        .is_ok()
+    );
+}
+
+fn mount(point: &str, source: &str, fs_type: &str, options: &[&str]) -> Mount {
+    Mount {
+        mount_point: point.into(),
+        source: Some(source.into()),
+        fs_type: fs_type.into(),
+        options: options.iter().map(|o| (*o).to_string()).collect(),
+    }
+}
+
+fn staging(pki_bundle: Option<&str>) -> Boot {
+    Boot {
+        lanzaboote: true,
+        enroll_keys: true,
+        pki_bundle: pki_bundle.map(Into::into),
+        ..Boot::default()
+    }
+}
+
+#[test]
+fn keys_are_staged_only_where_the_installed_system_keeps_them() {
+    let disk = [mount("/", "/dev/vda2", "ext4", &[])];
+    let stage = |boot: &Boot, mounts: &[Mount]| {
+        check_staging(boot, mounts, PrepareKeys::Install, "web1").map_err(|e| format!("{e:#}"))
+    };
+    stage(&staging(Some("/var/lib/sbctl")), &disk).unwrap();
+
+    // Impermanence: a tmpfs root, the bundle bind-mounted from /persist.
+    let impermanent = [
+        mount("/", "none", "tmpfs", &["mode=755"]),
+        mount("/persist", "/dev/vda2", "ext4", &[]),
+        mount(
+            "/var/lib/sbctl",
+            "/persist/var/lib/sbctl",
+            "none",
+            &["bind"],
+        ),
+    ];
+    let err = stage(&staging(Some("/var/lib/sbctl")), &impermanent).unwrap_err();
+    assert!(
+        err.contains("bind-mounts /persist/var/lib/sbctl over /var/lib/sbctl")
+            && err.contains("Point boot.lanzaboote.pkiBundle at /persist/var/lib/sbctl,")
+            && err.contains("secureBoot.prepareKeys = \"first-boot\""),
+        "{err}"
+    );
+    // Pointed at the persistent path itself, as the refusal says.
+    stage(&staging(Some("/persist/var/lib/sbctl")), &impermanent).unwrap();
+    let err = stage(&staging(Some("/etc/secureboot")), &impermanent).unwrap_err();
+    assert!(
+        err.contains("mounts a tmpfs at /")
+            && err.contains("a filesystem that is kept across boots"),
+        "{err}"
+    );
+    let err = stage(&staging(None), &disk).unwrap_err();
+    assert!(err.contains("sets no boot.lanzaboote.pkiBundle"), "{err}");
+}
+
+#[test]
+fn keys_left_to_the_first_boot_are_none_of_the_installs_business() {
+    let impermanent = [
+        mount("/", "none", "tmpfs", &[]),
+        mount(
+            "/var/lib/sbctl",
+            "/persist/var/lib/sbctl",
+            "none",
+            &["bind"],
+        ),
+    ];
+    let boot = staging(Some("/var/lib/sbctl"));
+    check_staging(&boot, &impermanent, PrepareKeys::FirstBoot, "web1").unwrap();
+    // Nothing enrolls keys by itself: nothing to stage.
+    let plain = Boot {
+        enroll_keys: false,
+        ..boot
+    };
+    check_staging(&plain, &impermanent, PrepareKeys::Install, "web1").unwrap();
 }

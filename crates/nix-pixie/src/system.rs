@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use tracing::info;
 
-use crate::{nix, nixlog};
+use crate::metadata::PrepareKeys;
+use crate::{nix, nixlog, ui};
 
 /// What the controller needs to know before building: evaluated without
 /// building anything. Devices that aren't set evaluate to `null` instead of
@@ -74,6 +75,10 @@ const FACTS: &str = r#"config: {
       enrollKeys = (config.boot.lanzaboote.enable or false)
         && (config.boot.lanzaboote.autoEnrollKeys.enable or false);
       enrollReboots = config.boot.lanzaboote.autoEnrollKeys.autoReboot or false;
+      pkiBundle =
+        if config.boot.lanzaboote.enable or false
+        then config.boot.lanzaboote.pkiBundle or null
+        else null;
       grub = loader.grub.enable;
       grubEfi = loader.grub.efiSupport;
       grubBios = builtins.any (d: d != "nodev") grubDevices;
@@ -192,6 +197,8 @@ pub struct Boot {
     /// It reboots right after preparing them (`autoEnrollKeys.autoReboot`),
     /// for the boot loader to enroll them.
     pub enroll_reboots: bool,
+    /// `boot.lanzaboote.pkiBundle`: where its keys are, `<it>/keys`.
+    pub pki_bundle: Option<String>,
     pub grub: bool,
     /// GRUB installs an EFI binary.
     pub grub_efi: bool,
@@ -292,6 +299,40 @@ pub struct Built {
     pub disko_script: String,
     /// `system.build.toplevel`.
     pub toplevel: String,
+    /// The script that makes and stages lanzaboote's Secure Boot keys in
+    /// the installed system ([`SECURE_BOOT_KEYS`]), if the install does.
+    pub secure_boot_keys: Option<String>,
+}
+
+/// A function of `nixosConfigurations.<name>` to the script that runs
+/// lanzaboote's key preparation during the install. Its own file, which the
+/// VM tests import to prebuild the same derivation.
+pub const SECURE_BOOT_KEYS: &str = include_str!("secure-boot-keys.nix");
+
+/// The program of [`SECURE_BOOT_KEYS`]' output.
+pub const SECURE_BOOT_KEYS_PROGRAM: &str = "bin/nix-pixie-secure-boot-keys";
+
+/// The derivations to build, by one evaluation of
+/// `nixosConfigurations.<name>` (which has its packages, unlike `config`).
+fn derivations(secure_boot_keys: bool) -> String {
+    let keys = if secure_boot_keys {
+        format!("((\n{SECURE_BOOT_KEYS}\n) system).drvPath")
+    } else {
+        "null".to_string()
+    };
+    format!(
+        "system: {{\n  diskoScript = system.config.system.build.diskoScript.drvPath;\n  \
+         toplevel = system.config.system.build.toplevel.drvPath;\n  \
+         secureBootKeys = {keys};\n}}"
+    )
+}
+
+impl Boot {
+    /// Whether the install makes and stages the Secure Boot keys, rather
+    /// than the first boot.
+    pub fn stages_keys(&self, prepare: PrepareKeys) -> bool {
+        self.enroll_keys && prepare == PrepareKeys::Install
+    }
 }
 
 impl Configuration {
@@ -342,15 +383,47 @@ impl Configuration {
             .with_context(|| format!("unexpected facts about nixosConfigurations.{}", self.name))
     }
 
-    /// Builds the disko script and the system in one evaluation, with Nix's
-    /// progress on the running step.
-    pub async fn build(&self) -> Result<Built> {
+    /// Builds the disko script and the system, with `secure_boot_keys` also
+    /// the script that stages the Secure Boot keys: one evaluation for
+    /// their derivations, then one build, with Nix's progress on the running
+    /// step.
+    pub async fn build(&self, secure_boot_keys: bool) -> Result<Built> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Derivations {
+            disko_script: String,
+            toplevel: String,
+            secure_boot_keys: Option<String>,
+        }
         let started = std::time::Instant::now();
+        ui::progress("evaluating");
+        let system = format!("{}#nixosConfigurations.\"{}\"", self.flake, self.name);
+        let evaluated = nix::command()
+            .args(["eval", "--json", &system, "--apply"])
+            .arg(derivations(secure_boot_keys))
+            .output()
+            .await
+            .context("running `nix eval` (is Nix installed?)")?;
+        if !evaluated.status.success() {
+            bail!(
+                "evaluating nixosConfigurations.{} failed:\n{}",
+                self.name,
+                String::from_utf8_lossy(&evaluated.stderr).trim()
+            );
+        }
+        let drvs: Derivations = serde_json::from_slice(&evaluated.stdout).with_context(|| {
+            format!(
+                "unexpected derivations of nixosConfigurations.{}",
+                self.name
+            )
+        })?;
         let mut command = nix::command();
-        command
-            .args(["build", "--no-link", "--json"])
-            .arg(self.attr(".system.build.diskoScript"))
-            .arg(self.attr(".system.build.toplevel"));
+        command.args(["build", "--no-link", "--json"]).args(
+            [&drvs.disko_script, &drvs.toplevel]
+                .into_iter()
+                .chain(drvs.secure_boot_keys.as_ref())
+                .map(|drv| format!("{drv}^out")),
+        );
         let output = nixlog::run(command).await.context("running `nix build`")?;
         if !output.status.success() {
             bail!(
@@ -378,11 +451,19 @@ pub fn parse_build_output(json: &[u8]) -> Result<Built> {
     let results: Vec<Result> =
         serde_json::from_slice(json).context("unexpected output of `nix build --json`")?;
     let out = |r: &Result| r.outputs.get("out").cloned();
-    match results.as_slice() {
-        [disko, toplevel] => Ok(Built {
-            disko_script: out(disko).context("the disko script has no `out`")?,
-            toplevel: out(toplevel).context("the system has no `out`")?,
-        }),
-        other => bail!("`nix build` reported {} results, expected 2", other.len()),
-    }
+    let (disko, toplevel, keys) = match results.as_slice() {
+        [disko, toplevel] => (disko, toplevel, None),
+        [disko, toplevel, keys] => (disko, toplevel, Some(keys)),
+        other => bail!(
+            "`nix build` reported {} results, expected 2 or 3",
+            other.len()
+        ),
+    };
+    Ok(Built {
+        disko_script: out(disko).context("the disko script has no `out`")?,
+        toplevel: out(toplevel).context("the system has no `out`")?,
+        secure_boot_keys: keys
+            .map(|keys| out(keys).context("the Secure Boot keys' script has no `out`"))
+            .transpose()?,
+    })
 }

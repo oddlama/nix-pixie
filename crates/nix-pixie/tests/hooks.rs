@@ -57,6 +57,20 @@ fn hooks_run_right_after_their_last_dependency() {
 }
 
 #[test]
+fn hooks_can_bring_the_secure_boot_keys_or_use_them_once_staged() {
+    assert_eq!(
+        order(&[
+            ("enroll-tpm", hook(&["secure-boot"], &[])),
+            ("own-keys", hook(&["install"], &["secure-boot"])),
+        ]),
+        [
+            (Step::Install, "own-keys".to_string()),
+            (Step::SecureBoot, "enroll-tpm".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn hooks_can_order_each_other() {
     // `b` must wait for `a`, `c` must come before `a`: c, a, b. Same names
     // and constraints, alphabetical among the free.

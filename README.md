@@ -466,7 +466,7 @@ pixie = nix-pixie.lib.mkPixie {
 
 `after` and `before` refer to other hooks or to the steps of the install:
 `approve`, `facter`, `host-key`, `disks`, `build`, `format`, `copy`, `install`,
-`finish` and `boot`. A hook runs as early as that allows, with your terminal
+`secure-boot`, `finish` and `boot`. A hook runs as early as that allows, with your terminal
 attached, so it can ask for a YubiKey touch.
 
 - **`$PIXIE_CONTEXT`** is a JSON file with what is known so far: the machine,
@@ -575,11 +575,10 @@ switch it back with `postCreateHook = "zfs set keylocation=prompt <dataset>"`.
 
 nix-pixie installs systems that boot with
 [lanzaboote](https://github.com/nix-community/lanzaboote). The easiest way lets
-the machine make its own keys and enroll them on its first boot, so they never
-leave it:
+the machine make its own keys and enroll them by itself, so they never leave
+it:
 
 ```nix
-imports = [ nix-pixie.nixosModules.default ];
 boot.lanzaboote = {
   enable = true;
   pkiBundle = "/var/lib/sbctl";
@@ -597,11 +596,36 @@ Keys can only be enrolled while the firmware is in Setup Mode, that is without
 any Secure Boot keys. So before you boot the installer, clear them in the
 firmware settings (look for "Reset to Setup Mode" or "Delete all keys"). That
 also turns Secure Boot off, which the installer needs since it isn't signed.
-The controller checks this before it erases anything. On its first boot the
-machine creates its keys and reboots, systemd-boot enrolls them, and from then
-on it boots with Secure Boot on. Microsoft's keys are enrolled as well,
-because the firmware of some graphics and network cards is signed with them
-(`autoEnrollKeys.includeMicrosoftKeys`).
+The controller checks this before it erases anything. Microsoft's keys are
+enrolled as well, because the firmware of some graphics and network cards is
+signed with them (`autoEnrollKeys.includeMicrosoftKeys`).
+
+During the install, right after the boot loader (step `secure-boot`),
+nix-pixie runs lanzaboote's own units inside the installed system, as its
+first boot would: `generate-sb-keys` makes the keys there, and
+`prepare-sb-auto-enroll` stages them on the ESP for systemd-boot, with the
+options you set, and signs what is there. The controller builds what runs them
+from your configuration, which needs nothing of nix-pixie for it. On the first
+boot, systemd-boot enrolls the keys and restarts once, before Linux starts. So
+the installed system starts with Secure Boot on from its first boot, and a
+disk that asks for a passphrase or a security key's PIN asks once, from a
+verified initrd. If lanzaboote's units fail, so does the install, with what
+they said, and nothing they made is left behind.
+
+The keys are made below `pkiBundle`, so it has to be on a filesystem the
+install writes to. With impermanence, point it at the persistent path itself
+(`pkiBundle = "/persist/var/lib/sbctl"`) rather than bind-mounting that over
+`/var/lib/sbctl`: keys made below the bind mount would be hidden at the first
+boot, so the controller refuses that before it erases anything.
+
+`secureBoot.prepareKeys = "first-boot"` on a machine leaves the keys to its
+first boot, as lanzaboote alone does: that boot makes and stages them, and
+reboots for systemd-boot to enroll them. Until Linux has started once, the
+firmware then holds no keys, so the unsigned installer still boots should
+that first boot fail; keys staged during the install are enrolled before
+Linux starts, so after a failed first boot the firmware's keys have to be
+cleared again for the installer (with Microsoft's keys enrolled, another
+distribution's signed rescue medium boots all the same).
 
 lanzaboote adds no boot entry to the firmware, so nix-pixie does: "Linux Boot
 Manager", first in the boot order, as systemd-boot itself would. Then the
@@ -610,15 +634,17 @@ the reboot that enrolls the keys. That needs
 `boot.loader.efi.canTouchEfiVariables = true`; without it nix-pixie leaves the
 firmware alone, and you take the installer out before the machine reboots.
 
-The controller checks the installed system after that reboot, with Secure Boot
-on: `nixosModules.default` has the SSH server wait for the keys, so the boot
-that prepares them never answers. Without the module, the controller refuses a
-configuration with `autoReboot` before it erases anything, unless it checks the
-first boot some other way (`bootCheck`).
+With `first-boot`, the controller checks the installed system after that
+reboot, with Secure Boot on: `nixosModules.default` has the SSH server wait for
+the keys, so the boot that prepares them never answers (or order `sshd` after
+`prepare-sb-auto-enroll.service` yourself). Without either, the controller
+refuses a configuration with `autoReboot` before it erases anything, unless it
+checks the first boot some other way (`bootCheck`).
 
 To bring your own keys instead, for example the same ones for a whole fleet,
-leave out `autoGenerateKeys` and have a hook write them to
-`$PIXIE_OUT/files/var/lib/sbctl/` before `install`.
+leave out `autoGenerateKeys` and have a hook write them below
+`$PIXIE_OUT/files/<pkiBundle>/` before `secure-boot`: they are staged instead
+of made.
 
 ### Hardware reports
 

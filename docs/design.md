@@ -33,9 +33,9 @@ we build on them.
 | Host keys: pull mode (target generates, public key recorded in the repo before building) | done; no rekeying hook yet | `checks.vm-install` |
 | Host keys: push mode (from a hook, stored on the target, checked after boot) | done | `checks.vm-install-luks-scripted` |
 | Sessions outliving their connection (network gone for up to 10 minutes): reconnect, resume, every request carried out once | done | `checks.vm-push` (a push cut off for 35 s, and an interrupted controller that frees the target at once), `checks.vm-install-hooks` (a hook's program running through a 35 s cut); network namespaces by hand |
-| Secure Boot with lanzaboote: keys made and enrolled by the installed system's first boot, Setup Mode checked before erasing | done | `checks.vm-iso-secure-boot` (from Setup Mode to Secure Boot on, with OVMF), unit tests of the check |
+| Secure Boot with lanzaboote: keys made by lanzaboote's own units inside the installed system during the install and staged for systemd-boot, which enrolls them before Linux first starts (`secureBoot.prepareKeys = "install"`, a script the controller builds from the configuration); or by the first boot (`"first-boot"`). Setup Mode checked, and `pkiBundle` refused where the installed system's mounts hide it, before erasing | done | `checks.vm-iso-secure-boot` (from Setup Mode to Secure Boot on, with OVMF, one boot of Linux), `checks.vm-iso-secure-boot-first-boot`, `checks.secure-boot-keys` (the script on stand-ins for lanzaboote's units: conditions, cleanup, refusals), unit tests of the checks |
 | The firmware boot entry lanzaboote doesn't make ("Linux Boot Manager", first in the boot order), when `canTouchEfiVariables` allows | done; that it wins over a USB stick ahead of it only on real firmware (OVMF puts QEMU's order first) | `checks.vm-iso-secure-boot` (entry made, listed), unit tests of efibootmgr's output |
-| The SSH check sees the boot after the enrollment reboot: sshd waits for lanzaboote's key preparation (`nixosModules.default`), configurations without that refused | done | `checks.vm-iso-secure-boot` (sshd never started on the enrolling boot), unit tests of the refusal |
+| With keys left to the first boot, the SSH check sees the boot after the enrollment reboot: sshd waits for lanzaboote's key preparation (`nixosModules.default`, or ordered so by hand), configurations without that refused | done | `checks.vm-iso-secure-boot-first-boot` (sshd never started on the enrolling boot), unit tests of the refusal |
 | Long sessions across link-local flaps | the installer avoids the flaps; a session that loses its connection to one anyway resumes | `checks.vm-link-local` |
 | Targets on other networks (`--target HOST`, unicast probes) running the agent package on a stock NixOS live system (`nix run …#agent`) | done; this way the target must be reachable on UDP 47011/47012 | `checks.vm-remote` (target behind a router with its default firewall; plain NixOS, none of our modules) |
 | Targets nobody can connect to (NAT, closed firewall): found at a relay with only the code, then a direct path where one can be punched. n0's public relays by default, `--relay URL` for others, `--no-relay` for none | done for target-shown codes | `checks.vm-relay` (no open ports; first a whole install through the relay with no route at all, then one over a punched path, with the host key checked after boot); by hand through n0's relay between two NATed network namespaces |
@@ -537,7 +537,8 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
     boot enrolls them (lanzaboote's `autoEnrollKeys`) is refused unless the
     firmware is in Setup Mode (implemented). Otherwise the enrollment fails
     on that boot, and the machine runs without Secure Boot without anybody
-    noticing.
+    noticing. Keys staged during the install: `pkiBundle` on a filesystem
+    the installed system keeps there (implemented, see the Secure Boot plan).
   - number of disks the disko config needs vs selected
   - fixed partition sizes vs disk size
   - closure size (`nix path-info -S`) vs the expected `/mnt` capacity
@@ -1097,16 +1098,48 @@ direct path to a server with a public address, without any hole punching.
      Secure Boot doesn't restrict userspace. This same portability is what the
      kexec and rescue-system path needs.
   2. Allow signing our image with user keys (shim/MOK, or lanzaboote keys).
-  3. Lanzaboote key enrollment (implemented): the installed system does it.
-     lanzaboote's `autoGenerateKeys` makes the keys on the first boot and
-     `autoEnrollKeys` leaves them on the ESP for systemd-boot, which enrolls
-     them on the next. The keys never leave the machine, and nix-pixie needs
-     no code on the target for it: the controller checks Setup Mode before
-     erasing (clearing the keys is a step in the firmware's settings, before
-     the installer boots) and tells the operator what the first boot does.
-     Enrolling from the installer instead would save a reboot, but once the
-     keys are in, the unsigned installer doesn't boot again, so a failure
-     after that would leave a machine that needs its firmware reset.
+  3. Lanzaboote key enrollment (implemented): systemd-boot enrolls the keys,
+     never the installer. The controller checks Setup Mode before erasing
+     (clearing the keys is a step in the firmware's settings, before the
+     installer boots). By default (`secureBoot.prepareKeys = "install"`) the
+     keys are made and staged during the install, after the boot loader:
+     lanzaboote's own units, `generate-sb-keys` (`autoGenerateKeys`) and
+     `prepare-sb-auto-enroll` (`autoEnrollKeys`), run inside the installed
+     system (`nixos-enter`) as its first boot would run them. systemd-boot
+     enrolls the staged `.auth` files on the first boot and resets before
+     Linux starts, and both units skip themselves by their conditions from
+     then on. The keys never leave the machine.
+     - The script that runs them is built by the controller from
+       `crates/nix-pixie/src/secure-boot-keys.nix` applied to the
+       configuration (`nix eval --apply`, with the system's other
+       derivations), so configurations need nothing of nix-pixie (hosts that
+       deploy themselves may not even fetch it). It reproduces what systemd
+       would do for these units: their command line, environment, a fresh
+       runtime directory, `ConditionPathExists=`. Settings it doesn't
+       reproduce (another user, more commands, other conditions, a command
+       line with anything to expand) fail the evaluation, before erasing.
+       Afterwards each path the conditions say must not exist does, or the
+       step fails and removes what it made, so the first boot starts over.
+       lanzaboote could offer such a script itself; then this would run it.
+     - Why the install and not the first boot: the first boot ran Linux
+       unverified and rebooted, so a disk unlocked by hand was unlocked
+       twice, the first time into an unsigned initrd; and a failure of the
+       preparation went unnoticed (sshd is only ordered after it).
+     - What it costs: the keys are enrolled before the installed Linux has
+       started once. If that first boot fails, the unsigned installer only
+       boots again once the firmware's keys are cleared (shim-signed rescue
+       media boot with Microsoft's keys, enrolled by default). Enrolling
+       from the installer itself, as once considered, would put that risk
+       before the install is even done; staging doesn't, the firmware stays
+       in Setup Mode until the installed system's first boot.
+     - `pkiBundle` must be on a filesystem the install writes to:
+       `nixos-enter` mounts nothing of the system's own, so keys made below
+       a bind mount (impermanence) or in memory would be hidden or gone at
+       the first boot. Refused before erasing, pointing at the persistent
+       path.
+     - `"first-boot"` keeps lanzaboote's own way: the first boot prepares
+       the keys and reboots (`autoReboot`), and the controller tells the
+       operator so.
 - **Version skew:** the protocol version is in DNS-SD TXT and in the handshake.
   The controller supports the current and previous protocol versions, so old
   USB sticks keep working.

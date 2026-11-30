@@ -28,6 +28,7 @@ const METADATA: &str = r#"{
             "match": { "mac": [], "dmiSerial": ["SN-42"] },
             "disks": { "file": null },
             "hostKey": { "mode": "pull", "publicKeyPath": "machines/db1/host.pub" },
+            "secureBoot": { "prepareKeys": "first-boot" },
             "hooks": {
                 "rekey": { "command": "agenix-rekey", "args": ["rekey"], "after": ["host-key"], "before": ["build"] }
             },
@@ -67,6 +68,12 @@ fn parses_and_suggests() {
         Some("machines/db1/host.pub")
     );
     assert_eq!(metadata.machines["web1"].host_key.mode, HostKeyMode::None);
+    // Flakes from before the option: staged during the install.
+    assert_eq!(
+        metadata.machines["web1"].secure_boot.prepare_keys,
+        PrepareKeys::Install
+    );
+    assert_eq!(db1.secure_boot.prepare_keys, PrepareKeys::FirstBoot);
 
     let by_mac = metadata.suggest(&inventory("52:54:00:12:01:02", None));
     assert_eq!(

@@ -35,7 +35,9 @@ use crate::plan::{self, Choice, Resolution};
 use crate::preflight;
 use crate::push;
 use crate::secrets;
-use crate::system::{Boot, Built, Configuration, Disko, Facts, Mount, Ssh};
+use crate::system::{
+    Boot, Built, Configuration, Disko, Facts, Mount, SECURE_BOOT_KEYS_PROGRAM, Ssh,
+};
 use crate::target::Target;
 use crate::ui;
 
@@ -210,6 +212,8 @@ struct Known<'a> {
     ssh: Option<bool>,
     /// Whether the layout reads disk keys.
     keys: bool,
+    /// Whether the install stages the Secure Boot keys, once evaluated.
+    secure_boot_keys: bool,
 }
 
 impl<'a> Known<'a> {
@@ -265,6 +269,10 @@ fn step_list(args: &InstallArgs, known: Known<'_>) -> Vec<(String, String)> {
     list.hooks(Step::Copy);
     list.add("install", "Install the boot loader");
     list.hooks(Step::Install);
+    if known.secure_boot_keys {
+        list.add("secure-boot", "Stage the Secure Boot keys");
+    }
+    list.hooks(Step::SecureBoot);
     let finish = match args.then {
         Then::Reboot => Some("Unmount and reboot"),
         Then::Poweroff => Some("Unmount and power off"),
@@ -416,9 +424,50 @@ struct Check {
     machine: String,
     /// The first boot may wait for a disk passphrase on the console.
     encrypted: bool,
-    /// The first boot enrolls the Secure Boot keys: `Some(true)` if it
-    /// reboots right after for that.
-    enrolls_keys: Option<bool>,
+    /// How the Secure Boot keys get into the firmware, if they do.
+    enrollment: Option<Enrollment>,
+}
+
+/// How the installed system's Secure Boot keys (lanzaboote's
+/// `autoEnrollKeys`) get into its firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enrollment {
+    /// Staged during the install: systemd-boot enrolls them on the first
+    /// boot and restarts once, before Linux starts.
+    Staged,
+    /// The first boot prepares them and reboots for systemd-boot to enroll
+    /// them (`autoReboot`).
+    Rebooting,
+    /// The first boot prepares them; systemd-boot enrolls them whenever the
+    /// machine boots next.
+    NextBoot,
+}
+
+/// How the Secure Boot keys get into the firmware, from the configuration
+/// and what the install `staged` (how each of lanzaboote's units went), as
+/// recorded in `report`.
+fn enrollment(
+    boot: &Boot,
+    staged: Option<BTreeMap<String, String>>,
+    report: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<Enrollment>> {
+    let enrollment = match (&staged, boot.enroll_keys, boot.enroll_reboots) {
+        (Some(_), _, _) => Enrollment::Staged,
+        (None, true, true) => Enrollment::Rebooting,
+        (None, true, false) => Enrollment::NextBoot,
+        (None, false, _) => return Ok(None),
+    };
+    let mut entry = serde_json::Map::new();
+    let keys = match enrollment {
+        Enrollment::Staged => "staged",
+        Enrollment::Rebooting | Enrollment::NextBoot => "first-boot",
+    };
+    entry.insert("keys".into(), keys.into());
+    if let Some(units) = staged {
+        entry.insert("units".into(), serde_json::to_value(units)?);
+    }
+    report.insert("secureBoot".into(), entry.into());
+    Ok(Some(enrollment))
 }
 
 impl Check {
@@ -589,7 +638,7 @@ fn boot_notice(check: &Check, args: &InstallArgs) -> Vec<String> {
     if check.encrypted {
         // Whether unlocking needs anyone (TPM2, key files, a unit of its own
         // may not) can't be told from here.
-        lines.push(if check.enrolls_keys == Some(true) {
+        lines.push(if check.enrollment == Some(Enrollment::Rebooting) {
             "Its disks are encrypted: it may ask for the passphrase on its console on each \
              of the two boots; type it there."
                 .into()
@@ -599,13 +648,18 @@ fn boot_notice(check: &Check, args: &InstallArgs) -> Vec<String> {
                 .into()
         });
     }
-    match check.enrolls_keys {
-        Some(true) => lines.push(
+    match check.enrollment {
+        Some(Enrollment::Staged) => lines.push(
+            "On its first boot, systemd-boot enrolls its Secure Boot keys and restarts once \
+             before Linux starts."
+                .into(),
+        ),
+        Some(Enrollment::Rebooting) => lines.push(
             "On its first boot it prepares its Secure Boot keys and reboots by itself, for \
              systemd-boot to enroll them."
                 .into(),
         ),
-        Some(false) => lines.push(
+        Some(Enrollment::NextBoot) => lines.push(
             "On its first boot it prepares its Secure Boot keys; systemd-boot enrolls them \
              when it next boots."
                 .into(),
@@ -843,7 +897,13 @@ async fn prepare(
         step.done(format!("{} key file(s)", key_files.len()));
     }
 
-    let built = build(&configuration, &planned_facts(&facts, &choices)).await?;
+    let secure_boot_keys = facts.boot.stages_keys(machine.secure_boot.prepare_keys);
+    let built = build(
+        &configuration,
+        &planned_facts(&facts, &choices),
+        secure_boot_keys,
+    )
+    .await?;
     hooks.context.system = Some(built.toplevel.clone());
     hooks_after(&mut hooks, Step::Build, link, None).await?;
     Ok(Plan {
@@ -909,10 +969,15 @@ async fn facter_step(
     Ok(())
 }
 
-/// Builds the system and the disko script. A failed build can be fixed
+/// Builds the system and the disko script, and the script that stages the
+/// Secure Boot keys if the install does. A failed build can be fixed
 /// meanwhile and tried again, as long as the fix leaves alone what the
 /// install was `planned` for.
-async fn build(configuration: &Configuration, planned: &Facts) -> Result<Built> {
+async fn build(
+    configuration: &Configuration,
+    planned: &Facts,
+    secure_boot_keys: bool,
+) -> Result<Built> {
     let mut again = false;
     ui::retrying(
         &format!("Build nixosConfigurations.{}", configuration.name()),
@@ -922,7 +987,7 @@ async fn build(configuration: &Configuration, planned: &Facts) -> Result<Built> 
             }
             again = true;
             let step = ui::start("build");
-            let built = configuration.build().await?;
+            let built = configuration.build(secure_boot_keys).await?;
             step.done("");
             Ok(built)
         },
@@ -990,12 +1055,15 @@ async fn evaluate(
     }
     let firmware = machine.firmware.apply(&inventory.firmware);
     preflight::check_boot(&facts.boot, &firmware, &machine.configuration)?;
+    let prepare = machine.secure_boot.prepare_keys;
     preflight::check_boot_check(
         &facts.boot,
         &facts.ssh,
         args.boot_check.unwrap_or(machine.boot_check),
+        prepare,
         &machine.configuration,
     )?;
+    preflight::check_staging(&facts.boot, &facts.mounts, prepare, &machine.configuration)?;
     let host_key = host_key_path(pulled, &facts, &machine.configuration)?;
     if let Some((_, path)) = &host_key {
         persist::check_host_key(&facts.mounts, path, &machine.configuration)?;
@@ -1013,6 +1081,7 @@ async fn evaluate(
             machine: Some(machine),
             ssh: Some(facts.ssh.enable),
             keys: !needs.is_empty(),
+            secure_boot_keys: facts.boot.stages_keys(prepare),
         },
     ));
     step.done(facts.system.clone());
@@ -1102,7 +1171,11 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
 
     let bulk = bulk::open(link).await?;
-    let (fstype, copied) = send_system(link, &root, &built.toplevel).await?;
+    let sent: Vec<String> = std::iter::once(&built.toplevel)
+        .chain(&built.secure_boot_keys)
+        .cloned()
+        .collect();
+    let (fstype, copied) = send_system(link, &root, &sent).await?;
     hooks_after(&mut hooks, Step::Copy, link, None).await?;
     place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
     let step = ui::start("install");
@@ -1110,6 +1183,12 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     install_system(link, &root, &built.toplevel, key_path).await?;
     step.done("");
     hooks_after(&mut hooks, Step::Install, link, Some(&root)).await?;
+    place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
+    let staged = match &built.secure_boot_keys {
+        Some(script) => Some(stage_keys(link, &root, script).await?),
+        None => None,
+    };
+    hooks_after(&mut hooks, Step::SecureBoot, link, Some(&root)).await?;
     place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
 
     let mut report = report(
@@ -1130,6 +1209,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     if let Some(addr) = bulk {
         report.insert("pushVia".into(), addr.to_string().into());
     }
+    let enrollment = enrollment(&boot, staged, &mut report)?;
     // A lease may have come since pairing (a NIC whose driver is slow).
     let addrs = own_addresses(link).await?;
     if !addrs.is_empty() {
@@ -1146,7 +1226,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
         expected,
         boot_check,
         encrypted: !(disko.encryption.luks.is_empty() && disko.encryption.zfs.is_empty()),
-        enrolls_keys: boot.enroll_keys.then_some(boot.enroll_reboots),
+        enrollment,
         boot_entry,
         macs,
     };
@@ -1168,7 +1248,7 @@ struct Leaving {
     expected: Option<PublicKey>,
     boot_check: BootCheck,
     encrypted: bool,
-    enrolls_keys: Option<bool>,
+    enrollment: Option<Enrollment>,
     /// What the firmware needs to boot the installed system next.
     boot_entry: bootentry::Plan,
     /// The target's NICs' MACs.
@@ -1193,7 +1273,7 @@ async fn leave(
         expected,
         boot_check,
         encrypted,
-        enrolls_keys,
+        enrollment,
         boot_entry,
         macs,
     } = leaving;
@@ -1236,7 +1316,7 @@ async fn leave(
         live,
         machine: name,
         encrypted,
-        enrolls_keys,
+        enrollment,
     };
     Ok(match boot_check {
         BootCheck::Ssh => check
@@ -1337,19 +1417,15 @@ async fn format_disks(
     Ok(())
 }
 
-/// Copies the system into the store under `root` on the target. Returns
-/// that store's filesystem type and what was copied.
-async fn send_system(link: &Link, root: &str, toplevel: &str) -> Result<(String, push::Copied)> {
+/// Copies the system (and what runs in it during the install, `paths`
+/// after the first) into the store under `root` on the target. Returns that
+/// store's filesystem type and what was copied.
+async fn send_system(link: &Link, root: &str, paths: &[String]) -> Result<(String, push::Copied)> {
     let fstype = push::prepare_disk_store(link, root).await?;
     let into = format!("into {root}, {fstype}");
     let step = ui::start_with("copy", into.clone());
     push::warn_if_relayed(&link.connection());
-    let copied = push::send(
-        link,
-        &StreamRequest::Store { root: root.into() },
-        std::slice::from_ref(&toplevel.to_string()),
-    )
-    .await?;
+    let copied = push::send(link, &StreamRequest::Store { root: root.into() }, paths).await?;
     step.done(if copied.what.is_empty() {
         into
     } else {
@@ -1389,6 +1465,93 @@ fn report(
         report.insert(key.into(), value);
     }
     Ok(report)
+}
+
+/// The most of the staging script's stdout kept, from its end: its last
+/// line is a summary in JSON.
+const STAGED_BYTES: usize = 4096;
+
+/// Has the target make and stage the Secure Boot keys in the installed
+/// system, running lanzaboote's own units as its first boot would (see
+/// `secure-boot-keys.nix`). Returns how each unit went (`ran`, or
+/// `skipped` by its conditions, as for keys a hook provided).
+async fn stage_keys(link: &Link, root: &str, script: &str) -> Result<BTreeMap<String, String>> {
+    let step = ui::start_with(
+        "secure-boot",
+        "running lanzaboote's units in the installed system",
+    );
+    let request = ControllerMsg::Exec {
+        program: format!("{script}/{SECURE_BOOT_KEYS_PROGRAM}"),
+        args: Vec::new(),
+        root: Some(root.into()),
+        input: None,
+    };
+    let mut stdout = Vec::new();
+    let mut tail = Tail::default();
+    let reply = link
+        .request_with_output(&request, async |frame| {
+            if let TargetMsg::ExecOutput { stderr, chunk } = frame {
+                trace!(bytes = chunk.len(), stderr, "staging output");
+                if stderr {
+                    tail.push(&chunk);
+                } else {
+                    stdout.extend_from_slice(&chunk);
+                    if let Some(excess) = stdout.len().checked_sub(STAGED_BYTES) {
+                        stdout.drain(..excess);
+                    }
+                }
+            }
+        })
+        .await?;
+    let first_boot = "Nothing it made is left behind. If this can't work during the install, \
+                      leave the keys to the first boot (the machine's secureBoot.prepareKeys = \
+                      \"first-boot\")";
+    match reply {
+        TargetMsg::ExecExited { code: Some(0) } => {}
+        TargetMsg::ExecExited { code } => {
+            ui::note(&[tail.lines(OUTPUT_TAIL_LINES)]);
+            let how = code.map_or_else(
+                || "killed by a signal".to_string(),
+                |c| format!("exit code {c}"),
+            );
+            bail!("staging the Secure Boot keys failed ({how}, see above). {first_boot}");
+        }
+        TargetMsg::ExecFailed { error } => {
+            bail!(
+                "staging the Secure Boot keys failed: {}",
+                sanitise(&error, 300)
+            )
+        }
+        _ => bail!("unexpected reply to staging the Secure Boot keys"),
+    }
+    debug!(output = %tail.lines(OUTPUT_TAIL_LINES), "staged the Secure Boot keys");
+    // Its last line: anything nixos-enter may say comes before.
+    let stdout = String::from_utf8_lossy(&stdout);
+    let summary = stdout.lines().rfind(|line| !line.trim().is_empty());
+    let units: BTreeMap<String, String> = summary
+        .map(serde_json::from_str)
+        .transpose()
+        .ok()
+        .flatten()
+        .with_context(|| {
+            format!(
+                "unexpected summary from staging the Secure Boot keys: {}",
+                sanitise(summary.unwrap_or_default(), 200)
+            )
+        })?;
+    let ran = |unit: &str| units.get(unit).map(String::as_str);
+    // Not made: a hook or the system's activation put them there.
+    let keys = match ran("generate-sb-keys") {
+        Some("ran") => "made",
+        _ => "there already",
+    };
+    let staged = match ran("prepare-sb-auto-enroll") {
+        Some("ran") => "staged for systemd-boot",
+        _ => "already staged",
+    };
+    info!(?units, "Secure Boot keys {keys}, {staged}");
+    step.done(format!("keys {keys}, {staged}"));
+    Ok(units)
 }
 
 /// Puts the files hooks wrote so far into the installed system, unless

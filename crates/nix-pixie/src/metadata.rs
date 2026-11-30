@@ -36,6 +36,8 @@ pub struct Machine {
     pub secrets: Secrets,
     #[serde(default)]
     pub boot_check: BootCheck,
+    #[serde(default)]
+    pub secure_boot: SecureBoot,
     /// Enabled hooks, by name (see `crate::hooks`).
     pub hooks: BTreeMap<String, Hook>,
 }
@@ -154,6 +156,29 @@ pub enum BootCheck {
     #[serde(rename = "none")]
     #[value(name = "none")]
     Nothing,
+}
+
+/// The machine's Secure Boot, where its configuration enrolls lanzaboote's
+/// keys by itself (`boot.lanzaboote.autoEnrollKeys`).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecureBoot {
+    #[serde(default)]
+    pub prepare_keys: PrepareKeys,
+}
+
+/// When lanzaboote's units make the keys and stage them on the ESP, for
+/// systemd-boot to enroll (`secureBoot.prepareKeys`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrepareKeys {
+    /// During the install, in the installed system: systemd-boot enrolls
+    /// them on the first boot, before Linux starts.
+    #[default]
+    Install,
+    /// On the installed system's first boot, as lanzaboote alone does,
+    /// which then reboots (or not) for systemd-boot to enroll them.
+    FirstBoot,
 }
 
 /// Where secrets hooks give the controller for the repository go.

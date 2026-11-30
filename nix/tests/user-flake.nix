@@ -91,9 +91,10 @@ let
       sources.rust-overlay
     ];
 
+  # The whole system, which has its packages too.
   evalTarget =
     devices: extraModules:
-    (import "${pkgs.path}/nixos/lib/eval-config.nix" {
+    import "${pkgs.path}/nixos/lib/eval-config.nix" {
       system = null;
       modules = [
         "${disko}/module.nix"
@@ -106,11 +107,21 @@ let
       ]
       ++ lib.optional withLanzaboote (import ./lanzaboote.nix lanzaboote)
       ++ extraModules;
-    }).config;
+    };
 
-  prebuilt = lib.mapAttrs (
+  systems = lib.mapAttrs (
     _: c: evalTarget (lib.mapAttrs (_: d: d.built) c.disks) (c.builtModules or [ ])
   ) configurations;
+  prebuilt = lib.mapAttrs (_: system: system.config) systems;
+  # What the controller builds to stage the Secure Boot keys during the
+  # install, for configurations that enroll them: from the same file it
+  # applies, so the same derivation.
+  secureBootKeys = lib.concatMap (
+    system:
+    lib.optional (system.config.boot.lanzaboote.autoEnrollKeys.enable or false) (
+      import ../../crates/nix-pixie/src/secure-boot-keys.nix system
+    )
+  ) (lib.attrValues systems);
   prebuiltPackages = lib.optionalAttrs (packages != null) (
     import (./targets + "/${packages}") { inherit pkgs; }
   );
@@ -215,6 +226,7 @@ in
       c.system.build.diskoScript
       c.system.build.toplevel
     ]) (lib.attrValues prebuilt)
+    ++ secureBootKeys
     ++ lib.attrValues prebuiltPackages;
   };
 

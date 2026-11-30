@@ -5,8 +5,10 @@
 #
 # With lanzaboote's source, the system has Secure Boot instead
 # (`targets/secure-boot.nix`). The firmware starts in Setup Mode, without
-# keys, so the unsigned installer boots, and the installed system enrolls
-# its own keys.
+# keys, so the unsigned installer boots. The install makes the keys in the
+# installed system and stages them, and systemd-boot enrolls them on the
+# first boot, before Linux starts; or, with `prepareKeys = "first-boot"`,
+# the first boot makes them and reboots for systemd-boot to enroll them.
 #
 # The image is `packages.installer-iso` plus the test driver's backdoor (and
 # lighter compression). Its network is our installer's: no DHCP server on the
@@ -18,10 +20,13 @@
   nixpkgs,
   disko,
   lanzaboote ? null,
+  # With lanzaboote: the machine's `secureBoot.prepareKeys`.
+  prepareKeys ? "install",
 }:
 let
   inherit (pkgs) lib;
   secureBoot = lanzaboote != null;
+  staged = secureBoot && prepareKeys == "install";
 
   flake =
     import ./user-flake.nix
@@ -45,6 +50,7 @@ let
               mode = "pull";
               publicKeyPath = "machines/web1/ssh_host_ed25519_key.pub";
             };
+            web1.secureBoot.prepareKeys = "${prepareKeys}";
           }
         '';
       };
@@ -65,10 +71,12 @@ let
 
   # Python lines for the body of a subtest.
   body = lines: lib.concatMapStrings (line: "    ${line}\n") lines;
-  enrollingBoots = lib.optionalString secureBoot (body [
+  # Staged: systemd-boot enrolls the keys and resets before Linux starts
+  # (in the same QEMU, which `allow_reboot` keeps running), so the first
+  # Linux boot is the only one.
+  enrollingBoots = lib.optionalString (secureBoot && !staged) (body [
     "# The first boot creates the keys, leaves them on the ESP for"
-    "# systemd-boot and reboots (in the same QEMU, which `allow_reboot`"
-    "# keeps running); systemd-boot enrolls them and resets."
+    "# systemd-boot and reboots; systemd-boot enrolls them and resets."
     "target.connect()"
     "target.connected = False"
     "target.connect()"
@@ -87,23 +95,60 @@ let
         "assert \"Linux Boot Manager\" in status, status"
       ]
   );
-  secureBootOn = lib.optionalString secureBoot (body [
-    "assert \"Secure Boot: enabled (user)\" in status, status"
-    "boots = target.succeed(\"journalctl --list-boots --quiet\").strip().splitlines()"
-    "assert len(boots) == 2, boots"
-    "# Made on the target, and nowhere else."
-    "target.succeed(\"test -s /var/lib/sbctl/keys/db/db.key\")"
-    "# The boot that prepared the keys never answered SSH: the controller"
-    "# saw this one (nix-pixie.nixosModules.default)."
-    "target.succeed(\"journalctl -b -1 -u prepare-sb-auto-enroll | grep -q .\")"
-    "target.fail(\"journalctl -b -1 -u sshd | grep -q 'Server listening'\")"
-    "target.succeed(\"journalctl -b 0 -u sshd | grep -q 'Server listening'\")"
-  ]);
-  toldAboutKeys = lib.optionalString secureBoot (body [
-    "# Told while it waited."
-    "assert \"prepares its Secure Boot keys and reboots by itself\" in output, output"
-    "assert report[\"bootEntry\"][\"created\"], report"
-  ]);
+  secureBootOn = lib.optionalString secureBoot (
+    body (
+      [
+        "assert \"Secure Boot: enabled (user)\" in status, status"
+        "boots = target.succeed(\"journalctl --list-boots --quiet\").strip().splitlines()"
+        "# Made on the target, and nowhere else."
+        "target.succeed(\"test -s /var/lib/sbctl/keys/db/db.key\")"
+      ]
+      ++ (
+        if staged then
+          [
+            "# The installed system started once, with Secure Boot on: the"
+            "# keys were staged, and both of lanzaboote's units skipped themselves."
+            "assert len(boots) == 1, boots"
+            "for unit in ['generate-sb-keys', 'prepare-sb-auto-enroll']:"
+            "    result = target.succeed(f'systemctl show -P ConditionResult {unit}').strip()"
+            "    assert result == 'no', (unit, result)"
+            "target.succeed(\"test -s /boot/loader/keys/auto/db.auth\")"
+            "target.succeed(\"journalctl -b 0 -u sshd | grep -q 'Server listening'\")"
+          ]
+        else
+          [
+            "assert len(boots) == 2, boots"
+            "# The boot that prepared the keys never answered SSH: the controller"
+            "# saw this one (nix-pixie.nixosModules.default)."
+            "target.succeed(\"journalctl -b -1 -u prepare-sb-auto-enroll | grep -q .\")"
+            "target.fail(\"journalctl -b -1 -u sshd | grep -q 'Server listening'\")"
+            "target.succeed(\"journalctl -b 0 -u sshd | grep -q 'Server listening'\")"
+          ]
+      )
+    )
+  );
+  toldAboutKeys = lib.optionalString secureBoot (
+    body (
+      [
+        "# Told while it waited."
+        "assert report[\"bootEntry\"][\"created\"], report"
+      ]
+      ++ (
+        if staged then
+          [
+            "assert \"keys made, staged for systemd-boot\" in output, output"
+            "assert \"systemd-boot enrolls its Secure Boot keys and restarts once\" in output, output"
+            "assert report[\"secureBoot\"] == {\"keys\": \"staged\", \"units\": {"
+            "    \"generate-sb-keys\": \"ran\", \"prepare-sb-auto-enroll\": \"ran\"}}, report"
+          ]
+        else
+          [
+            "assert \"prepares its Secure Boot keys and reboots by itself\" in output, output"
+            "assert report[\"secureBoot\"] == {\"keys\": \"first-boot\"}, report"
+          ]
+      )
+    )
+  );
 
   install = lib.concatStringsSep " " [
     "nix-pixie controller install --code CODE --machine web1 --disk main=vda"
@@ -111,7 +156,13 @@ let
   ];
 in
 pkgs.testers.runNixOSTest {
-  name = if secureBoot then "nix-pixie-iso-secure-boot" else "nix-pixie-iso-uefi";
+  name =
+    if staged then
+      "nix-pixie-iso-secure-boot"
+    else if secureBoot then
+      "nix-pixie-iso-secure-boot-first-boot"
+    else
+      "nix-pixie-iso-uefi";
 
   nodes = {
     controller = {

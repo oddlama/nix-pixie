@@ -173,6 +173,7 @@
                   inherit (inputs) flake-parts;
                   flakeModule = inputs.self.flakeModules.default;
                 };
+                secure-boot-keys = import ./nix/tests/secure-boot-keys.nix { inherit pkgs; };
                 eval-disks = import ./nix/tests/eval-disks.nix {
                   inherit pkgs;
                   inherit (inputs) disko;
@@ -213,6 +214,13 @@
                   inherit pkgs;
                   inherit (inputs) nixpkgs disko lanzaboote;
                   package = config.packages.default;
+                };
+                # The same, with the keys left to the first boot.
+                vm-iso-secure-boot-first-boot = import ./nix/tests/iso.nix {
+                  inherit pkgs;
+                  inherit (inputs) nixpkgs disko lanzaboote;
+                  package = config.packages.default;
+                  prepareKeys = "first-boot";
                 };
                 vm-remote = import ./nix/tests/remote.nix {
                   inherit pkgs;

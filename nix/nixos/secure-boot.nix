@@ -5,6 +5,10 @@
 # its host key (nix-pixie, after the install) sees the boot after the
 # enrollment, with Secure Boot on. On later boots the preparation is skipped,
 # and nothing waits.
+#
+# Only needed for keys left to the first boot (the machine's
+# `secureBoot.prepareKeys = "first-boot"`): keys staged during the install
+# have the preparation skipped from the first boot on.
 { config, lib, ... }:
 let
   lanzaboote = config.boot.lanzaboote or { };

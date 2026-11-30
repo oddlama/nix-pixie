@@ -358,7 +358,20 @@ fn build_results_come_in_installable_order() {
         Built {
             disko_script: "/nix/store/a-disko".into(),
             toplevel: "/nix/store/b-nixos-system".into(),
+            secure_boot_keys: None,
         }
+    );
+    let staging = br#"[
+        {"drvPath": "/nix/store/a-disko.drv", "outputs": {"out": "/nix/store/a-disko"}},
+        {"drvPath": "/nix/store/b-nixos-system.drv", "outputs": {"out": "/nix/store/b-nixos-system"}},
+        {"drvPath": "/nix/store/c-keys.drv", "outputs": {"out": "/nix/store/c-nix-pixie-secure-boot-keys"}}
+    ]"#;
+    assert_eq!(
+        parse_build_output(staging)
+            .unwrap()
+            .secure_boot_keys
+            .as_deref(),
+        Some("/nix/store/c-nix-pixie-secure-boot-keys")
     );
     assert!(parse_build_output(b"[]").is_err());
 }

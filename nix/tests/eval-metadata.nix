@@ -51,6 +51,7 @@ let
         hooks.notify.enable = false;
         # Back to the option's own default.
         facter.reportPath = null;
+        secureBoot.prepareKeys = "first-boot";
       };
       # A configuration that isn't for installing.
       installer.enable = false;
@@ -116,6 +117,7 @@ let
         };
         secrets.recipients = [ ];
         bootCheck = "ssh";
+        secureBoot.prepareKeys = "install";
         hooks = {
           rekey = rekey // {
             args = [ "rekey" ];
@@ -149,6 +151,7 @@ let
         };
         secrets.recipients = [ ];
         bootCheck = "ssh";
+        secureBoot.prepareKeys = "install";
         hooks = { inherit rekey notify; };
       };
       generic = {
@@ -177,6 +180,7 @@ let
         };
         secrets.recipients = [ ];
         bootCheck = "ssh";
+        secureBoot.prepareKeys = "install";
         hooks = { inherit rekey notify; };
       };
       db1 = {
@@ -205,6 +209,7 @@ let
         };
         secrets.recipients = [ ];
         bootCheck = "ssh";
+        secureBoot.prepareKeys = "first-boot";
         hooks = { inherit rekey; };
       };
     };

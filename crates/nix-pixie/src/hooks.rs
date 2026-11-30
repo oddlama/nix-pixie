@@ -46,6 +46,10 @@ pub enum Step {
     Copy,
     /// `nixos-install` set the profile and installed the boot loader.
     Install,
+    /// lanzaboote's Secure Boot keys are made and staged on the ESP (if
+    /// the configuration enrolls them and the machine has them prepared
+    /// during the install).
+    SecureBoot,
     /// Unmounted and exported; the target reboots or powers off.
     Finish,
     /// The installed system answered over SSH, with the expected key.
@@ -53,7 +57,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Approve,
         Self::Facter,
         Self::HostKey,
@@ -62,6 +66,7 @@ impl Step {
         Self::Format,
         Self::Copy,
         Self::Install,
+        Self::SecureBoot,
         Self::Finish,
         Self::Boot,
     ];
@@ -76,6 +81,7 @@ impl Step {
             Self::Format => "format",
             Self::Copy => "copy",
             Self::Install => "install",
+            Self::SecureBoot => "secure-boot",
             Self::Finish => "finish",
             Self::Boot => "boot",
         }

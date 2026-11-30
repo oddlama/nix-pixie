@@ -4,20 +4,24 @@
 use anyhow::{Result, bail};
 use nix_pixie_proto::inventory::Firmware;
 
-use crate::metadata::BootCheck;
-use crate::system::{Boot, Ssh};
+use crate::metadata::{BootCheck, PrepareKeys};
+use crate::persist::{self, Placement};
+use crate::system::{Boot, Mount, Ssh};
 
 /// Whether checking the installed system by its SSH host key can be fooled:
 /// a first boot that reboots to enroll the Secure Boot keys (lanzaboote's
 /// `autoReboot`) would answer with the key, and the check report it up,
-/// unless the SSH server waits for the keys.
+/// unless the SSH server waits for the keys. Keys staged during the
+/// install leave the first boot nothing to reboot for.
 pub fn check_boot_check(
     boot: &Boot,
     ssh: &Ssh,
     boot_check: BootCheck,
+    prepare: PrepareKeys,
     configuration: &str,
 ) -> Result<()> {
     if boot.enroll_keys
+        && !boot.stages_keys(prepare)
         && boot.enroll_reboots
         && ssh.enable
         && boot_check == BootCheck::Ssh
@@ -33,6 +37,46 @@ pub fn check_boot_check(
         );
     }
     Ok(())
+}
+
+/// Whether the install can make and stage the Secure Boot keys where the
+/// installed system finds them: below `boot.lanzaboote.pkiBundle`, on a
+/// filesystem the install writes to and the system mounts again.
+pub fn check_staging(
+    boot: &Boot,
+    mounts: &[Mount],
+    prepare: PrepareKeys,
+    configuration: &str,
+) -> Result<()> {
+    if !boot.stages_keys(prepare) {
+        return Ok(());
+    }
+    let first_boot = "or leave the keys to the first boot (the machine's \
+                      secureBoot.prepareKeys = \"first-boot\")";
+    let Some(bundle) = &boot.pki_bundle else {
+        bail!(
+            "nixosConfigurations.{configuration} enrolls Secure Boot keys, but sets no \
+             boot.lanzaboote.pkiBundle for them to be made or found in: set it, {first_boot}"
+        );
+    };
+    let keys = format!("{}/keys", bundle.trim_end_matches('/'));
+    let placement = persist::placement(mounts, &keys);
+    let Some(problem) = placement.problem("the Secure Boot keys", &keys, configuration) else {
+        return Ok(());
+    };
+    match placement {
+        Placement::Hidden { .. } => bail!(
+            "{problem}. Point boot.lanzaboote.pkiBundle at {}, where they are kept, {first_boot}",
+            placement
+                .instead()
+                .and_then(|path| path.strip_suffix("/keys"))
+                .unwrap_or("the directory shown there")
+        ),
+        Placement::Lost(_) | Placement::Kept => bail!(
+            "{problem}. Point boot.lanzaboote.pkiBundle at a filesystem that is kept across \
+             boots, {first_boot}"
+        ),
+    }
 }
 
 /// Whether the configuration's boot loader can boot on the target's
