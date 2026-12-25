@@ -5,11 +5,11 @@
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
-use nix_pixie_proto::ctrl::TargetMsg;
+use nix_pixie_proto::ctrl::{ExecBytes, TargetMsg};
 use nix_pixie_proto::frame::write_frame;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tracing::{info, trace};
+use tracing::{info, trace, warn};
 use zeroize::Zeroizing;
 
 use crate::net::Stream;
@@ -35,10 +35,13 @@ pub async fn run(
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Ok(Err(format!("{what}'s output is not connected")));
     };
-    forward(stream, stdout, stderr, |_, chunk| TargetMsg::Output {
+    if let Err(e) = forward(stream, stdout, stderr, |_, chunk| TargetMsg::Output {
         chunk,
     })
-    .await;
+    .await
+    {
+        warn!(what, "reading progress output: {e}");
+    }
     let status = child
         .wait()
         .await
@@ -86,14 +89,20 @@ pub async fn exec(
             let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, &input).await;
         });
     }
-    forward(stream, stdout, stderr, |stderr, chunk| {
+    let bytes = forward(stream, stdout, stderr, |stderr, chunk| {
         TargetMsg::ExecOutput { stderr, chunk }
     })
     .await;
     let status = child.wait().await.context("waiting for a hook's program")?;
     info!(%status, "hook's program finished");
-    Ok(TargetMsg::ExecExited {
-        code: status.code(),
+    Ok(match bytes {
+        Ok(bytes) => TargetMsg::ExecExited {
+            code: status.code(),
+            bytes,
+        },
+        Err(e) => TargetMsg::ExecFailed {
+            error: format!("the program ran but its output is incomplete: {e}"),
+        },
     })
 }
 
@@ -106,19 +115,25 @@ async fn forward(
     mut stdout: impl AsyncRead + Unpin,
     mut stderr: impl AsyncRead + Unpin,
     frame: impl Fn(bool, Vec<u8>) -> TargetMsg,
-) {
+) -> std::io::Result<ExecBytes> {
+    let mut bytes = ExecBytes::default();
+    let mut error = None;
     let mut connected = true;
     let mut out_buf = vec![0; 16 * 1024];
     let mut err_buf = vec![0; 16 * 1024];
     let (mut out_open, mut err_open) = (true, true);
     loop {
         // `read` is cancel-safe: a branch that loses the race loses no data.
-        // A read error counts as the end of that pipe.
-        let (n, from_stdout) = tokio::select! {
-            r = stdout.read(&mut out_buf), if out_open => (r.unwrap_or(0), true),
-            r = stderr.read(&mut err_buf), if err_open => (r.unwrap_or(0), false),
-            else => return,
+        let (read, from_stdout) = tokio::select! {
+            r = stdout.read(&mut out_buf), if out_open => (r, true),
+            r = stderr.read(&mut err_buf), if err_open => (r, false),
+            else => return error.map_or(Ok(bytes), Err),
         };
+        // On error still drain the other pipe so the program can finish.
+        let n = read.unwrap_or_else(|e| {
+            error = Some(e);
+            0
+        });
         if n == 0 {
             if from_stdout {
                 out_open = false;
@@ -128,14 +143,13 @@ async fn forward(
             continue;
         }
         trace!(bytes = n, "output");
-        let buf = if from_stdout { &out_buf } else { &err_buf };
-        let chunk = buf.get(..n).unwrap_or_default().to_vec();
-        if connected
-            && write_frame(stream, &frame(!from_stdout, chunk))
+        bytes.record(!from_stdout, n);
+        if connected {
+            let buf = if from_stdout { &out_buf } else { &err_buf };
+            let chunk = buf.get(..n).unwrap_or_default().to_vec();
+            connected = write_frame(stream, &frame(!from_stdout, chunk))
                 .await
-                .is_err()
-        {
-            connected = false;
+                .is_ok();
         }
     }
 }

@@ -1520,8 +1520,8 @@ async fn stage_keys(link: &Link, root: &str, script: &str) -> Result<BTreeMap<St
                       leave the keys to the first boot (the machine's secureBoot.prepareKeys = \
                       \"first-boot\")";
     match reply {
-        TargetMsg::ExecExited { code: Some(0) } => {}
-        TargetMsg::ExecExited { code } => {
+        TargetMsg::ExecExited { code: Some(0), .. } => {}
+        TargetMsg::ExecExited { code, .. } => {
             ui::note(&[tail.lines(OUTPUT_TAIL_LINES)]);
             let how = code.map_or_else(
                 || "killed by a signal".to_string(),

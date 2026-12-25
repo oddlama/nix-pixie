@@ -54,7 +54,7 @@ pub enum Event {
     Exited {
         code: Option<i32>,
     },
-    /// Why it didn't run.
+    /// Why it didn't run or its output is incomplete.
     Failed {
         error: String,
     },
@@ -190,7 +190,7 @@ pub async fn serve(mut hook: UnixStream, target: Target<'_>) -> Result<()> {
         })
         .await?;
     let event = match reply {
-        TargetMsg::ExecExited { code } => Event::Exited { code },
+        TargetMsg::ExecExited { code, .. } => Event::Exited { code },
         TargetMsg::ExecFailed { error } => Event::Failed {
             error: sanitise(&error, 600),
         },

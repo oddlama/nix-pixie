@@ -57,6 +57,14 @@ in
   # silent connection lasts. Its reply arrives once the session resumed.
   outage = hook "outage" ''
     "$PIXIE" target exec -- ${pkgs.coreutils}/bin/sleep 50.5
+    # The second cut loses stdout, not just the exit code. The program
+    # succeeds but the hook must not take its truncated output for a result.
+    if result=$("$PIXIE" target exec -- ${pkgs.bash}/bin/bash -c \
+        'echo before; ${pkgs.coreutils}/bin/sleep 10.5; echo lost' 2>&1); then
+      echo "outage: succeeded with $result" >&2
+      exit 1
+    fi
+    [[ "$result" == *"output is incomplete"* ]] || { echo "$result" >&2; exit 1; }
   '';
   # Fails the first time, like a hook whose password was mistyped.
   flaky = hook "flaky" ''

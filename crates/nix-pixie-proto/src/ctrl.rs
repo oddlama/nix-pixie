@@ -80,6 +80,24 @@ pub const MAX_FACTER_FRAME: usize = 16 * 1024 * 1024;
 /// is paired, so this guards against bugs rather than attacks.
 pub const MAX_CONTROLLER_FRAME: usize = 16 * 1024 * 1024;
 
+/// Bytes read from an `Exec` program, including any lost when the
+/// connection broke. Only the final reply is replayed on resume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecBytes {
+    pub stdout: u64,
+    pub stderr: u64,
+}
+
+impl ExecBytes {
+    pub fn record(&mut self, stderr: bool, len: usize) {
+        if stderr {
+            self.stderr += len as u64;
+        } else {
+            self.stdout += len as u64;
+        }
+    }
+}
+
 /// Messages the target sends to the controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetMsg {
@@ -138,9 +156,10 @@ pub enum TargetMsg {
     /// else its stdout.
     ExecOutput { stderr: bool, chunk: Vec<u8> },
     /// The program `Exec` ran is done: its exit code, `None` if a signal
-    /// ended it.
-    ExecExited { code: Option<i32> },
-    /// Why the program could not run.
+    /// ended it. The controller checks `bytes` against the `ExecOutput`
+    /// frames it received before reporting the exit code.
+    ExecExited { code: Option<i32>, bytes: ExecBytes },
+    /// Why the program could not run or its output is incomplete.
     ExecFailed { error: String },
     /// The session goes on after `Resume`: how many requests the target
     /// has answered. If that is one more than the controller has replies

@@ -17,7 +17,9 @@ use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use nix_pixie_proto::ALPN_RESUME;
-use nix_pixie_proto::ctrl::{ControllerMsg, MAX_FACTER_FRAME, MAX_TARGET_FRAME, TargetMsg};
+use nix_pixie_proto::ctrl::{
+    ControllerMsg, ExecBytes, MAX_FACTER_FRAME, MAX_TARGET_FRAME, TargetMsg,
+};
 use nix_pixie_proto::frame::{read_frame, write_frame};
 use nix_pixie_proto::inventory::Inventory;
 use tokio::sync::{Mutex, MutexGuard, watch};
@@ -222,9 +224,16 @@ impl Link {
         } else {
             MAX_TARGET_FRAME
         };
+        let mut received = ExecBytes::default();
         let mut send = true;
         loop {
-            let attempt = attempt(&mut state.stream, send.then_some(message), max, &mut output);
+            let attempt = attempt(
+                &mut state.stream,
+                send.then_some(message),
+                max,
+                &mut received,
+                &mut output,
+            );
             let result = match limit {
                 Some((limit, what)) => {
                     if let Ok(result) = tokio::time::timeout(limit, attempt).await {
@@ -241,6 +250,19 @@ impl Link {
             match result {
                 Ok(reply) => {
                     state.answered += 1;
+                    // The program ran, so count its reply even if the hook
+                    // can't use it. Never repeat it to recover output.
+                    if let TargetMsg::ExecExited { bytes, .. } = &reply
+                        && *bytes != received
+                    {
+                        return Ok(TargetMsg::ExecFailed {
+                            error: format!(
+                                "the program ran but its output is incomplete: received {} of {} \
+                                 stdout bytes and {} of {} stderr bytes",
+                                received.stdout, bytes.stdout, received.stderr, bytes.stderr
+                            ),
+                        });
+                    }
                     return Ok(reply);
                 }
                 Err(e) if state.resumable && is_lost(&state.conn) => {
@@ -316,18 +338,20 @@ async fn attempt(
     stream: &mut Stream,
     message: Option<&ControllerMsg>,
     max: usize,
+    received: &mut ExecBytes,
     output: &mut impl AsyncFnMut(TargetMsg),
 ) -> Result<TargetMsg> {
     if let Some(message) = message {
         write_frame(stream, message).await?;
     }
     loop {
-        match read_frame(stream, max).await? {
-            frame @ (TargetMsg::Output { .. } | TargetMsg::ExecOutput { .. }) => {
-                output(frame).await;
-            }
-            reply => return Ok(reply),
+        let frame = read_frame(stream, max).await?;
+        match &frame {
+            TargetMsg::ExecOutput { stderr, chunk } => received.record(*stderr, chunk.len()),
+            TargetMsg::Output { .. } => {}
+            _ => return Ok(frame),
         }
+        output(frame).await;
     }
 }
 

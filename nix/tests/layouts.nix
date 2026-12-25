@@ -14,8 +14,8 @@
 # - live: the controller runs on a terminal (with TERM set), so its console
 #   is live, and the first boot is checked once the test presses Enter.
 # - retry: on a live console, a question to answer with Enter when it shows.
-# - outage: a command line on the target (a pgrep pattern) during which the
-#   network goes away for longer than a silent connection lasts.
+# - outages: command lines on the target (pgrep patterns, in order) during
+#   which the network goes away for longer than a silent connection lasts.
 # - checks: Python run against the booted `installed` machine.
 {
   ext4 = {
@@ -132,7 +132,10 @@
     disks = [ "main" ];
     live = true;
     retry = "Run hook flaky again";
-    outage = "slee[p] 50.5";
+    outages = [
+      "slee[p] 50.5"
+      "slee[p] 10.5"
+    ];
     packages = "hook-packages.nix";
     hooks = ''
       {
@@ -175,8 +178,8 @@
       }, ran
       # Written by a program the hook ran inside the installed system.
       installed.succeed("test -e /var/lib/pixie/from-hook")
-      # The session outlived its connection (see `outage`).
-      assert "reconnected; the session goes on" in output, output
+      # The session outlived both connections (see `outages`).
+      assert output.count("reconnected; the session goes on") >= 2, output
       # It failed once, and ran again after the question.
       assert "flaky: failing on purpose" in output, output
       # The live console left the steps as the last word, all done.
