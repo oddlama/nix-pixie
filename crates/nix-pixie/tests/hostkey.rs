@@ -160,6 +160,38 @@ fn macs_make_eui64_link_local_addresses() {
 }
 
 #[test]
+fn new_leases_only_count_on_a_link_already_shared_with_the_installer() {
+    let own = [
+        (
+            2,
+            "192.168.4.10".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+        ),
+        (
+            3,
+            "10.0.2.15".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+        ),
+    ];
+    let fresh = [
+        "192.168.4.11",
+        "192.168.4.10",
+        "10.0.2.16",
+        "203.0.113.1",
+        "fe80::2",
+    ]
+    .map(|s| s.parse().unwrap());
+    assert_eq!(
+        local_leases(&fresh, &[2].into(), &own),
+        ["192.168.4.11:0".parse().unwrap()]
+    );
+    assert_eq!(
+        local_leases(&fresh, &[].into(), &own),
+        Vec::<std::net::SocketAddr>::new()
+    );
+}
+
+#[test]
 fn derived_addresses_are_only_on_links_shared_with_the_target() {
     use std::collections::BTreeSet;
     use std::net::SocketAddr;

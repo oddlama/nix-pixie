@@ -585,6 +585,29 @@ pub fn rescoped(
         .collect()
 }
 
+/// Re-resolve the scopes captured at pairing for each SSH check. A missing
+/// interface may come back, but its old index may now name another link.
+#[must_use]
+pub fn current_scopes(
+    addrs: &[SocketAddr],
+    names: &BTreeMap<u32, String>,
+    sys_net: &Path,
+) -> Vec<SocketAddr> {
+    addrs
+        .iter()
+        .copied()
+        .filter_map(|mut addr| {
+            if let SocketAddr::V6(v6) = &mut addr
+                && v6.ip().is_unicast_link_local()
+                && let Some(name) = names.get(&v6.scope_id())
+            {
+                v6.set_scope_id(interface_index(name, sys_net).ok()?);
+            }
+            Some(addr)
+        })
+        .collect()
+}
+
 /// Addresses worth dialing or probing.
 pub fn is_usable(ip: IpAddr) -> bool {
     !(ip.is_loopback()

@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 
-use nix_pixie::discovery::{Literal, interface_names, literal, rescoped, resolve_targets_in};
+use nix_pixie::discovery::{
+    Literal, current_scopes, interface_names, literal, rescoped, resolve_targets_in,
+};
 use nix_pixie_proto::announce::PROBE_PORT;
 
 /// A fake /sys/class/net with these interfaces and indices.
@@ -109,8 +111,13 @@ fn link_local_addresses_move_with_their_interface() {
         rescoped(&addrs, &names, &net),
         vec![on("fe80::2", 47011, 12)]
     );
-    // Gone, not back yet.
+    assert_eq!(
+        current_scopes(&addrs, &names, &net),
+        [on("fe80::2", 47011, 12), addrs[1], addrs[2]]
+    );
+    // Gone, not back yet. Do not query another machine that took the old index.
     std::fs::remove_dir_all(net.join("usb0")).unwrap();
+    assert_eq!(current_scopes(&addrs, &names, &net), [addrs[1], addrs[2]]);
     assert_eq!(rescoped(&addrs, &names, &net), Vec::<SocketAddr>::new());
     assert_eq!(
         interface_names(addrs, Path::new("/nonexistent")),

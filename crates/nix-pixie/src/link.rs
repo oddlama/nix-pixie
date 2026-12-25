@@ -111,6 +111,12 @@ impl Link {
         Self { shared, keeper }
     }
 
+    /// Interface names captured when pairing, for link-local addresses
+    /// whose scopes can change even after the session ends.
+    pub fn interfaces(&self) -> &BTreeMap<u32, String> {
+        &self.shared.interfaces
+    }
+
     /// The target's endpoint id.
     pub fn target(&self) -> EndpointId {
         self.shared.peer.id

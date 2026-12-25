@@ -204,6 +204,31 @@ pub fn shared_links(addrs: &[SocketAddr], own: &[(u32, Ipv4Addr, Ipv4Addr)]) -> 
     links
 }
 
+/// Fresh IPv4 leases on a controller link where the installer was already
+/// reached. Don't turn an inventory of unrelated NICs, NAT addresses or the
+/// controller's own addresses into SSH destinations.
+#[must_use]
+pub fn local_leases(
+    latest: &[IpAddr],
+    links: &BTreeSet<u32>,
+    own: &[(u32, Ipv4Addr, Ipv4Addr)],
+) -> Vec<SocketAddr> {
+    latest
+        .iter()
+        .filter_map(|ip| {
+            let IpAddr::V4(v4) = ip.to_canonical() else {
+                return None;
+            };
+            if !crate::discovery::is_usable(v4.into()) || own.iter().any(|(_, addr, _)| *addr == v4)
+            {
+                return None;
+            }
+            let addr = SocketAddr::new(v4.into(), 0);
+            (!shared_links(&[addr], own).is_disjoint(links)).then_some(addr)
+        })
+        .collect()
+}
+
 /// Where a target with NICs of `macs` may answer on `links` by the
 /// link-local addresses it makes from them: for an installed system that
 /// gets no other address, or none the controller knows.

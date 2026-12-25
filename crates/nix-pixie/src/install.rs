@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::bootentry;
 use crate::bulk;
 use crate::controller::{self, Approved, describe_disk, show_disk};
-use crate::discovery::{Method, Peer};
+use crate::discovery::{self, Method, Peer};
 use crate::exit;
 use crate::facter;
 use crate::hooks::{self, Step};
@@ -414,6 +414,7 @@ enum After {
 /// Where and what to ask the installed system's SSH server.
 struct Check {
     addrs: Vec<SocketAddr>,
+    interfaces: BTreeMap<u32, String>,
     port: u16,
     /// Pull or push mode: the key the install put there.
     expected: Option<PublicKey>,
@@ -481,6 +482,14 @@ impl Check {
         let mut entry = serde_json::Map::new();
         match ssh_at {
             Some(Ok(addrs)) => {
+                let mut names = discovery::interface_names(
+                    addrs.iter().copied(),
+                    Path::new(discovery::SYS_NET),
+                );
+                // A former index may already have been reused. Prefer the
+                // names captured when pairing over those inferred now.
+                names.append(&mut self.interfaces);
+                self.interfaces = names;
                 self.addrs = addrs;
                 return Some(self);
             }
@@ -689,14 +698,24 @@ async fn wait_for_boot(
     args: &InstallArgs,
     step: &ui::Running,
 ) -> Result<hostkey::Seen> {
-    let hosts = hostkey::hosts(&check.addrs);
-    let at = hostkey::describe_hosts(&hosts);
+    let mut at = hostkey::describe_hosts(&hostkey::hosts(&check.addrs));
     let mut cadence =
         hostkey::Cadence::new(Instant::now(), args.boot_check_interval, args.boot_timeout);
     let mut enter = ui::interactive();
     let mut checks = 0_u32;
     while let Some(next) = cadence.next() {
         let asked = wait_until(next, &mut enter, step, checks).await;
+        let hosts = hostkey::hosts(&discovery::current_scopes(
+            &check.addrs,
+            &check.interfaces,
+            Path::new(discovery::SYS_NET),
+        ));
+        if hosts.is_empty() {
+            step.detail("waiting for the network interface");
+            cadence.checked(Instant::now());
+            continue;
+        }
+        at = hostkey::describe_hosts(&hosts);
         checks += 1;
         info!(
             check = checks,
@@ -1198,13 +1217,6 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
         report.insert("pushVia".into(), addr.to_string().into());
     }
     let enrollment = enrollment(&boot, staged, &mut report)?;
-    // A lease may have come since pairing (a NIC whose driver is slow).
-    let addrs = own_addresses(link).await?;
-    if !addrs.is_empty() {
-        let shown: Vec<String> = addrs.iter().map(ToString::to_string).collect();
-        info!(addresses = shown.join(", "), "the target's addresses now");
-        report.insert("targetAddresses".into(), shown.into());
-    }
     let boot_entry = bootentry::Plan::of(&boot, uefi, &root);
     let leaving = Leaving {
         name,
@@ -1266,6 +1278,13 @@ async fn leave(
         macs,
     } = leaving;
     add_boot_entry(link, &boot_entry, &name, args.then, report).await?;
+    // Use this same snapshot for reporting, NAT detection and fresh leases.
+    let latest = own_addresses(link).await?;
+    if !latest.is_empty() {
+        let shown: Vec<String> = latest.iter().map(ToString::to_string).collect();
+        info!(addresses = shown.join(", "), "the target's addresses now");
+        report.insert("targetAddresses".into(), shown.into());
+    }
     let shutdown = match args.then {
         Then::Stay => {
             exit::reached(exit::Phase::Installed);
@@ -1277,13 +1296,15 @@ async fn leave(
         Then::Reboot => Shutdown::Reboot,
         Then::Poweroff => Shutdown::PowerOff,
     };
-    // Asked while the target still answers.
     let ssh_at = if ssh.enable && boot_check == BootCheck::Ssh {
-        Some(
-            ssh_addrs(link, peer)
-                .await?
-                .map(|addrs| with_derived(addrs, &macs)),
-        )
+        // Only accept newly reported destinations when we can verify the
+        // answer, never for a relay-only peer or one behind NAT.
+        let leases = if expected.is_some() && !peer.addrs.is_empty() {
+            latest.as_slice()
+        } else {
+            &[]
+        };
+        Some(ssh_addrs(link, peer, &latest).map(|addrs| with_derived(addrs, &macs, leases)))
     } else {
         None
     };
@@ -1300,6 +1321,7 @@ async fn leave(
     no_files_left(hooks, Step::Finish)?;
     let check = Check {
         addrs: Vec::new(),
+        interfaces: link.interfaces().clone(),
         port: ssh.ports.first().copied().unwrap_or(22),
         expected,
         live,
@@ -1703,18 +1725,17 @@ async fn install_system(
 /// was found. One found only at a relay has no address we know to be its
 /// own: a direct path to it may end at a NAT, and whatever answers SSH at a
 /// NAT's address is another machine. So the target is asked.
-async fn ssh_addrs(link: &Link, peer: &Peer) -> Result<Result<Vec<SocketAddr>, String>> {
+fn ssh_addrs(link: &Link, peer: &Peer, own: &[IpAddr]) -> Result<Vec<SocketAddr>, String> {
     if !peer.addrs.is_empty() {
-        return Ok(Ok(peer.addrs.iter().copied().collect()));
+        return Ok(peer.addrs.iter().copied().collect());
     }
     let Route::Direct(addr) = net::route(&link.connection()) else {
-        return Ok(Err(
+        return Err(
             "it was only reached through a relay, so there is no address to ask for its host key"
                 .into(),
-        ));
+        );
     };
-    let own = own_addresses(link).await?;
-    Ok(if net::is_own(addr, &own) {
+    if net::is_own(addr, own) {
         Ok(vec![addr])
     } else {
         Err(format!(
@@ -1722,12 +1743,12 @@ async fn ssh_addrs(link: &Link, peer: &Peer) -> Result<Result<Vec<SocketAddr>, S
              asked for its host key from here",
             addr.ip()
         ))
-    })
+    }
 }
 
-/// `addrs`, and the link-local addresses the installed system may make from
-/// its NICs' MACs on the links the controller shares with it.
-fn with_derived(mut addrs: Vec<SocketAddr>, macs: &[String]) -> Vec<SocketAddr> {
+/// Add fresh leases and the link-local addresses the installed system may
+/// make from its MACs on links the controller shares with it.
+fn with_derived(mut addrs: Vec<SocketAddr>, macs: &[String], leases: &[IpAddr]) -> Vec<SocketAddr> {
     let own: Vec<(u32, Ipv4Addr, Ipv4Addr)> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -1737,11 +1758,8 @@ fn with_derived(mut addrs: Vec<SocketAddr>, macs: &[String]) -> Vec<SocketAddr> 
         })
         .collect();
     let links = hostkey::shared_links(&addrs, &own);
-    for addr in hostkey::from_macs(macs, &links) {
-        if !addrs.iter().any(|known| known.ip() == addr.ip()) {
-            addrs.push(addr);
-        }
-    }
+    addrs.extend(hostkey::from_macs(macs, &links));
+    addrs.extend(hostkey::local_leases(leases, &links, &own));
     addrs
 }
 
