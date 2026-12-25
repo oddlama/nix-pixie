@@ -62,10 +62,31 @@ pub fn private_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Private scratch space that removes its contents even if the task using
+/// it is cancelled.
+#[derive(Debug)]
+pub struct PrivateRamDir(PathBuf);
+
+impl PrivateRamDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateRamDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.0.display(), %error, "could not remove private scratch directory");
+        }
+    }
+}
+
 /// Like [`private_dir`], but in RAM, for what may be secrets, such as a
 /// hook's outputs: in `$XDG_RUNTIME_DIR`, `/run/user/<uid>` or `/dev/shm`,
-/// whichever is on tmpfs first.
-pub fn private_ram_dir() -> Result<PathBuf> {
+/// whichever is on tmpfs first. Removed on drop.
+pub fn private_ram_dir() -> Result<PrivateRamDir> {
     let mountinfo =
         std::fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
     let uid = rustix::process::getuid().as_raw();
@@ -91,7 +112,7 @@ pub fn private_ram_dir() -> Result<PathBuf> {
         .mode(0o700)
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
+    Ok(PrivateRamDir(dir))
 }
 
 /// Whether `path` is on a filesystem in RAM, by `mountinfo`.

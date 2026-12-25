@@ -8,9 +8,11 @@
 )]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use nix_pixie::hooks::{Step, schedule};
+use nix_pixie::hooks::{Context, Runner, Step, schedule};
 use nix_pixie::metadata::Hook;
+use nix_pixie::state::private_ram_dir;
 
 fn hook(after: &[&str], before: &[&str]) -> Hook {
     Hook {
@@ -126,6 +128,67 @@ fn commands_are_flake_outputs_unless_they_name_a_flake() {
         installable("/repo", "github:owner/repo#app"),
         "github:owner/repo#app"
     );
+}
+
+fn runner(dir: &Path, scripts: &[(&str, Step, &str)]) -> Runner {
+    let mut hooks = BTreeMap::new();
+    let mut programs = BTreeMap::new();
+    for &(name, step, script) in scripts {
+        let mut h = hook(&[step.name()], &[]);
+        h.args = vec!["-c".into(), script.into()];
+        hooks.insert(name.to_string(), h);
+        programs.insert(name.to_string(), "sh".into());
+    }
+    Runner::new(hooks, programs, dir.into(), Context::default()).unwrap()
+}
+
+#[tokio::test]
+async fn report_stops_at_the_hook_that_ran_but_failed() {
+    let dir = private_ram_dir().unwrap();
+    let mut runner = runner(
+        dir.path(),
+        &[
+            ("a", Step::Build, "true"),
+            ("b", Step::Build, r#"echo key > "$PIXIE_OUT/seen-host-key""#),
+            ("c", Step::Build, "true"),
+            ("d", Step::Copy, "true"),
+        ],
+    );
+    let error = runner.after(Step::Build, None).await.unwrap_err();
+    assert!(error.to_string().contains("hook b wrote seen-host-key"));
+    let report = runner.report();
+    assert_eq!(report[0]["ran"], true);
+    assert_eq!(report[1]["ran"], true);
+    assert_eq!(report[2]["ran"], false);
+    assert_eq!(report[3]["ran"], false);
+}
+
+#[tokio::test]
+async fn cancelling_a_running_hook_removes_its_private_directory() {
+    use tokio::time::{Duration, sleep};
+
+    let dir = private_ram_dir().unwrap();
+    let mut runner = runner(
+        dir.path(),
+        &[(
+            "wait",
+            Step::Approve,
+            r#"echo secret > "$PIXIE_OUT/host-key"; ln -s "$PIXIE_OUT" out; exec sleep 30"#,
+        )],
+    );
+    let out = dir.path().join("out");
+    let scratch = tokio::select! {
+        result = runner.after(Step::Approve, None) => panic!("hook exited: {result:?}"),
+        () = sleep(Duration::from_secs(5)) => panic!("hook did not start"),
+        path = async {
+            while !out.join("host-key").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::read_link(&out).unwrap()
+        } => path,
+    };
+    assert!(!scratch.parent().unwrap().try_exists().unwrap());
+    assert_eq!(runner.report()[0]["ran"], true);
 }
 
 #[test]

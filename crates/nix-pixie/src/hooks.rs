@@ -362,8 +362,8 @@ pub struct Runner {
     disk_keys: BTreeMap<String, Zeroizing<Vec<u8>>>,
     /// Push mode: the host's private key, until the `host-key` step.
     host_key: Option<Zeroizing<Vec<u8>>>,
-    /// The last step whose hooks ran.
-    reached: Option<Step>,
+    /// Hooks whose program started at least once, even if it failed.
+    ran: BTreeSet<String>,
     /// For `$PIXIE_OUT/encrypted/`.
     recipients: Vec<String>,
     /// From a hook after `boot`.
@@ -386,7 +386,7 @@ impl Runner {
             pending: Vec::new(),
             disk_keys: BTreeMap::new(),
             host_key: None,
-            reached: None,
+            ran: BTreeSet::new(),
             recipients: Vec::new(),
             seen_host_key: None,
         })
@@ -412,13 +412,7 @@ impl Runner {
     /// [`Self::take_files`]. With a `target`, their programs can run there
     /// (`"$PIXIE" target exec`).
     pub async fn after(&mut self, step: Step, target: Option<Target<'_>>) -> Result<()> {
-        self.reached = Some(step);
         for name in self.schedule.after(step).to_vec() {
-            let (Some(hook), Some(program)) = (self.hooks.get(&name), self.programs.get(&name))
-            else {
-                bail!("hook {name} was not resolved");
-            };
-            let (dir, context) = (&self.dir, &self.context);
             // A wrong PIN or a timeout shouldn't cost the install: each try
             // starts from scratch, with an empty $PIXIE_OUT.
             let outputs = ui::retrying(&format!("Run hook {name}"), async || {
@@ -426,7 +420,7 @@ impl Runner {
                 let outputs = {
                     // The hook may need the terminal, e.g. for a YubiKey PIN.
                     let _terminal = ui::suspend();
-                    run(&name, program, hook, step, dir, context, target).await?
+                    self.run(&name, step, target).await?
                 };
                 running.done("");
                 Ok(outputs)
@@ -525,7 +519,7 @@ impl Runner {
                 serde_json::json!({
                     "name": name,
                     "after": step.name(),
-                    "ran": self.reached.is_some_and(|reached| step <= reached),
+                    "ran": self.ran.contains(name),
                     "output": self.context.outputs.get(name),
                 })
             })
@@ -698,35 +692,30 @@ pub fn apply_manifest(files: &mut Vec<PlacedFile>, json: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Runs one hook's program, in `dir`, on the operator's terminal (its stdout
-/// goes to our stderr: our stdout is the result). Returns what it wrote.
-async fn run(
-    name: &str,
-    program: &Path,
-    hook: &Hook,
-    step: Step,
-    dir: &Path,
-    context: &Context,
-    target: Option<Target<'_>>,
-) -> Result<Outputs> {
-    // Outputs may be secrets: in RAM only.
-    let scratch = private_ram_dir()?;
-    let result = async {
-        let mut json = serde_json::to_value(context)?;
+impl Runner {
+    /// Runs one hook on the operator's terminal (its stdout goes to our
+    /// stderr: our stdout is the result). Returns what it wrote.
+    async fn run(&mut self, name: &str, step: Step, target: Option<Target<'_>>) -> Result<Outputs> {
+        let (Some(hook), Some(program)) = (self.hooks.get(name), self.programs.get(name)) else {
+            bail!("hook {name} was not resolved");
+        };
+        // Outputs may be secrets: in RAM only, until this attempt ends.
+        let scratch = private_ram_dir()?;
+        let mut json = serde_json::to_value(&self.context)?;
         if let Some(object) = json.as_object_mut() {
             object.insert("hook".into(), name.into());
             object.insert("step".into(), step.name().into());
         }
-        let context_file = scratch.join("context.json");
+        let context_file = scratch.path().join("context.json");
         std::fs::write(&context_file, serde_json::to_vec_pretty(&json)?)
             .context("writing the hook's context")?;
-        let out = scratch.join("out");
+        let out = scratch.path().join("out");
         std::fs::create_dir(&out).context("creating the hook's output directory")?;
 
         let mut command = tokio::process::Command::new(program);
         command
             .args(&hook.args)
-            .current_dir(dir)
+            .current_dir(&self.dir)
             .env("PIXIE_CONTEXT", &context_file)
             .env("PIXIE_OUT", &out)
             .env("PIXIE_HOOK", name)
@@ -738,7 +727,7 @@ async fn run(
         }
         let listener = match &target {
             Some(_) => {
-                let socket = scratch.join("target.sock");
+                let socket = scratch.path().join("target.sock");
                 command.env(target::SOCKET_ENV, &socket);
                 Some(UnixListener::bind(&socket).context("listening for the hook's requests")?)
             }
@@ -747,6 +736,7 @@ async fn run(
         let mut child = command
             .spawn()
             .with_context(|| format!("running hook {name}"))?;
+        self.ran.insert(name.to_string());
         // Serves the hook's requests for the target until it exits.
         let status = loop {
             let accept = async {
@@ -770,10 +760,6 @@ async fn run(
         }
         collect_outputs(&out).with_context(|| format!("what hook {name} wrote"))
     }
-    .await;
-    // Its outputs may be secrets.
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
 }
 
 /// The regular files under `root`, as files for the installed system (their
