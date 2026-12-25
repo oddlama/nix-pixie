@@ -65,8 +65,10 @@ pkgs.testers.runNixOSTest {
     def refused(args, reason):
         target.wait_for_file("/run/nix-pixie/code")
         code = target.succeed("cat /run/nix-pixie/code").strip()
+        # The test driver's console is a tty. A failed build must return
+        # its diagnostic instead of waiting for an answer to a retry prompt.
         status, out = controller.execute(
-            f"su - alice -c 'cd repo && nix-pixie controller install --yes --code {code} {args}' 2>&1"
+            f"su - alice -c 'cd repo && nix-pixie controller install --yes --code {code} {args}' </dev/null 2>&1"
         )
         assert status == 4 and reason in out, (status, out)
         assert "This erases everything" not in out, out

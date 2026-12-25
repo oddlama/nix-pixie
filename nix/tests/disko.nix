@@ -81,7 +81,7 @@ pkgs.testers.runNixOSTest {
     def install(args, expect_success=True):
         current = code()
         # Stay in the installer: the test inspects what is mounted.
-        cmd = f"su - alice -c 'cd repo && nix-pixie controller install --code {current} --then stay {args}'"
+        cmd = f"su - alice -c 'cd repo && nix-pixie controller install --code {current} --then stay {args}' </dev/null"
         if expect_success:
             report = json.loads(controller.succeed(cmd))
             next_code(current)
