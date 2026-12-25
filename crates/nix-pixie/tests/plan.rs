@@ -16,6 +16,7 @@ use nix_pixie_proto::inventory::{Content, Disk};
 fn disk(name: &str, by_id: &[&str]) -> Disk {
     Disk {
         name: name.into(),
+        diskseq: 1,
         by_id: by_id.iter().map(|s| (*s).to_string()).collect(),
         size_bytes: 2 << 30,
         serial: by_id

@@ -21,8 +21,6 @@ const EFI_GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const MAX_FIELD: usize = 128;
 /// `compatible` entries kept: real boards have a handful.
 const MAX_COMPATIBLE: usize = 8;
-/// Mount points listed per disk: enough to tell what holds it.
-const MAX_MOUNTS: usize = 16;
 
 /// Everything about this machine. `formatted` are the disks nix-pixie
 /// formatted earlier during this boot.
@@ -225,7 +223,8 @@ pub async fn disks(formatted: &BTreeSet<String>) -> Result<Vec<Disk>> {
             "--bytes",
             "--tree",
             "--output",
-            "NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,RM,RO,PTTYPE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS",
+            "NAME,TYPE,DISK-SEQ,SIZE,MODEL,SERIAL,TRAN,ROTA,RM,RO,PTTYPE,PTUUID,\
+             FSTYPE,UUID,LABEL,PARTLABEL,PARTUUID,PARTTYPE,START,MOUNTPOINTS",
         ])
         .output()
         .await
@@ -251,6 +250,7 @@ fn by_id_links(dir: &Path) -> HashMap<String, Vec<String>> {
             continue;
         }
         if let Ok(target) = std::fs::canonicalize(entry.path())
+            && target.parent() == Some(Path::new("/dev"))
             && let Some(name) = target.file_name()
         {
             links
@@ -285,8 +285,9 @@ pub fn parse_lsblk<S: std::hash::BuildHasher>(
             let mut mounts = Vec::new();
             walk(dev, &mut contents, &mut mounts);
             Some(Disk {
+                diskseq: number(dev, "disk-seq").unwrap_or(0),
                 by_id: by_id.get(&name).cloned().unwrap_or_default(),
-                size_bytes: number(dev, "size"),
+                size_bytes: number(dev, "size").unwrap_or(0),
                 model: text(dev, "model"),
                 serial: text(dev, "serial"),
                 transport: text(dev, "tran"),
@@ -294,6 +295,7 @@ pub fn parse_lsblk<S: std::hash::BuildHasher>(
                 removable: flag(dev, "rm"),
                 read_only: flag(dev, "ro"),
                 partition_table: text(dev, "pttype"),
+                partition_table_uuid: text(dev, "ptuuid"),
                 contents,
                 mounts,
                 formatted_this_boot: false,
@@ -306,14 +308,19 @@ pub fn parse_lsblk<S: std::hash::BuildHasher>(
 /// Collects signatures and mounts of `dev` and everything below it.
 fn walk(dev: &Value, contents: &mut Vec<Content>, mounts: &mut Vec<String>) {
     let fstype = text(dev, "fstype");
-    let partlabel = text(dev, "partlabel");
-    if fstype.is_some() || partlabel.is_some() {
+    let uuid = text(dev, "uuid");
+    let label = text(dev, "label");
+    if dev["type"] != "disk" || fstype.is_some() || uuid.is_some() || label.is_some() {
         contents.push(Content {
             device: text(dev, "name").unwrap_or_default(),
-            size_bytes: number(dev, "size"),
-            label: text(dev, "label"),
+            size_bytes: number(dev, "size").unwrap_or(0),
             fstype,
-            partlabel,
+            uuid,
+            label,
+            partlabel: text(dev, "partlabel"),
+            partuuid: text(dev, "partuuid"),
+            parttype: text(dev, "parttype"),
+            start_sector: number(dev, "start"),
         });
     }
     for mount in dev
@@ -324,9 +331,8 @@ fn walk(dev: &Value, contents: &mut Vec<Content>, mounts: &mut Vec<String>) {
         .filter_map(Value::as_str)
         .filter(|m| !m.is_empty())
     {
-        if mounts.len() < MAX_MOUNTS {
-            mounts.push(sanitise(mount, MAX_FIELD));
-        }
+        // A truncated list or path could hide a new mount on a retry.
+        mounts.push(mount.to_owned());
     }
     for child in dev
         .get("children")
@@ -353,10 +359,10 @@ fn flag(dev: &Value, key: &str) -> bool {
     }
 }
 
-fn number(dev: &Value, key: &str) -> u64 {
+fn number(dev: &Value, key: &str) -> Option<u64> {
     match dev.get(key) {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        _ => 0,
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
     }
 }

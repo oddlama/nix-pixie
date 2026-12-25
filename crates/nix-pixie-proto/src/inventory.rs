@@ -83,6 +83,9 @@ pub struct Nic {
 pub struct Disk {
     /// Kernel name, e.g. `nvme0n1`.
     pub name: String,
+    /// Linux disk sequence number. Changes on device reuse or media change
+    /// within this boot. Zero means unknown, never safe to format.
+    pub diskseq: u64,
     /// Names in `/dev/disk/by-id` that point at this disk (not partitions).
     pub by_id: Vec<String>,
     pub size_bytes: u64,
@@ -95,15 +98,16 @@ pub struct Disk {
     pub read_only: bool,
     /// `gpt` or `dos`, if there is one.
     pub partition_table: Option<String>,
-    /// Signatures found on the disk itself and its partitions (and anything
-    /// stacked on them, like LUKS or LVM).
+    /// Identifier of this instance of the partition table, if present.
+    pub partition_table_uuid: Option<String>,
+    /// Signatures and partitions, including unlabelled partitions and
+    /// anything stacked on them, like LUKS or LVM.
     pub contents: Vec<Content>,
     /// Where things on it are mounted (`[SWAP]` for swap), e.g. the
     /// installer's own boot medium.
     pub mounts: Vec<String>,
-    /// nix-pixie formatted it earlier during this boot of the installer, so
-    /// whatever is mounted from it belongs to that attempt, and the next
-    /// disko run unmounts it.
+    /// Still matches the disk, layout and mounts left by a successful disko
+    /// run during this boot. The next disko run can unmount that attempt.
     pub formatted_this_boot: bool,
 }
 
@@ -118,13 +122,19 @@ impl Disk {
     /// medium or anything else in use, unless it was nix-pixie's own doing.
     #[must_use]
     pub fn installable(&self) -> bool {
-        self.size_bytes > 0 && !self.read_only && (!self.in_use() || self.formatted_this_boot)
+        self.diskseq != 0
+            && self.size_bytes > 0
+            && !self.read_only
+            && (!self.in_use() || self.formatted_this_boot)
     }
 
     /// Whether installing onto this disk would destroy something.
     #[must_use]
     pub fn has_data(&self) -> bool {
-        self.partition_table.is_some() || !self.contents.is_empty()
+        self.partition_table.is_some()
+            || self.partition_table_uuid.is_some()
+            || !self.contents.is_empty()
+            || self.in_use()
     }
 }
 
@@ -136,8 +146,13 @@ pub struct Content {
     pub device: String,
     pub size_bytes: u64,
     pub fstype: Option<String>,
+    pub uuid: Option<String>,
     pub label: Option<String>,
     pub partlabel: Option<String>,
+    pub partuuid: Option<String>,
+    pub parttype: Option<String>,
+    /// Start of a partition in 512-byte sectors.
+    pub start_sector: Option<u64>,
 }
 
 /// Whether `id` is acceptable as a `/dev/disk/by-id` name. These end up in

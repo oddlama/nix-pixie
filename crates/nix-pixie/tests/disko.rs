@@ -85,6 +85,7 @@ fn links_like_udev_and_replaces_atomically() {
 fn refuses_disks_that_are_gone_or_in_use_right_now() {
     let disk = |name: &str| Disk {
         name: name.into(),
+        diskseq: 1,
         size_bytes: 1 << 30,
         ..Disk::default()
     };

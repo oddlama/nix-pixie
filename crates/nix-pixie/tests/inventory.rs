@@ -61,6 +61,7 @@ fn parses_lsblk() {
 fn disk_choices_show_stable_identifiers_without_trusting_terminal_input() {
     let mut disk = Disk {
         name: "sda".into(),
+        diskseq: 17,
         size_bytes: 1 << 30,
         model: Some("SSD".into()),
         serial: Some("A\x1b\u{202e}42".into()),
@@ -77,6 +78,32 @@ fn disk_choices_show_stable_identifiers_without_trusting_terminal_input() {
     assert!(show_disk(&disk).contains("ata-SSD_A42"));
     disk.by_id = vec!["bad\x1b[2J".into()];
     assert_eq!(show_disk(&disk), "sda 1.0 GiB SSD [HAS DATA: gpt]");
+}
+
+#[test]
+fn tracks_disk_incarnation_and_even_unlabelled_partitions() {
+    let json = serde_json::json!({"blockdevices": [
+        {"type":"disk", "name":"sda", "disk-seq":"42", "size":4096, "ptuuid":"table",
+         "children":[
+             {"type":"part", "name":"sda1", "start":1, "parttype":"83", "partuuid":"p1"},
+             {"type":"part", "name":"sda2", "start":"2", "fstype":"ext4", "uuid":"fs"}
+         ]},
+        {"type":"disk", "name":"sdb", "disk-seq":43, "size":4096, "fstype":"ext4", "uuid":"whole"},
+        {"type":"disk", "name":"sdc", "size":4096}
+    ]});
+    let disks = parse_lsblk(&json, &HashMap::new());
+    let disk = &disks[0];
+    assert_eq!(disk.diskseq, 42);
+    assert_eq!(disk.partition_table_uuid.as_deref(), Some("table"));
+    assert!(disk.has_data());
+    assert_eq!(disk.contents.len(), 2);
+    assert_eq!(disk.contents[0].parttype.as_deref(), Some("83"));
+    assert_eq!(disk.contents[0].partuuid.as_deref(), Some("p1"));
+    assert_eq!(disk.contents[1].uuid.as_deref(), Some("fs"));
+    assert_eq!(disk.contents[1].start_sector, Some(2));
+    assert_eq!(disks[1].diskseq, 43);
+    assert_eq!(disks[1].contents[0].uuid.as_deref(), Some("whole"));
+    assert!(!disks[2].installable(), "missing DISK-SEQ");
 }
 
 #[test]

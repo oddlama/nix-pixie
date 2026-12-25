@@ -51,6 +51,22 @@ fn has_data() {
 }
 
 #[test]
+fn a_mounted_retry_still_requires_identity_and_wipe_approval() {
+    let mut disk = Disk {
+        size_bytes: 1 << 30,
+        mounts: vec!["/mnt".into()],
+        formatted_this_boot: true,
+        ..Disk::default()
+    };
+    assert!(!disk.installable());
+    disk.diskseq = 17;
+    assert!(disk.installable());
+    assert!(disk.has_data());
+    disk.formatted_this_boot = false;
+    assert!(!disk.installable());
+}
+
+#[test]
 fn systems() {
     assert_eq!(nix_system("x86_64"), "x86_64-linux");
     assert_eq!(nix_system("aarch64"), "aarch64-linux");

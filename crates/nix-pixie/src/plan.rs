@@ -519,6 +519,8 @@ pub fn unusable(disk: &Disk) -> Option<String> {
         format!("{name} has no medium")
     } else if disk.read_only {
         format!("{name} is read-only")
+    } else if disk.diskseq == 0 {
+        format!("{name} has no Linux disk sequence number; cannot verify its identity")
     } else {
         let mounts: Vec<String> = disk.mounts.iter().map(|m| sanitise(m, 128)).collect();
         format!(
