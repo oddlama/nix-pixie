@@ -36,8 +36,13 @@ fn txt_rejects_bad_records() {
         from_map(&map)
     };
     // An installer older or newer than the controller.
-    assert_eq!(with("v", "1"), Err(AnnounceError::Version(1)));
-    assert_eq!(with("v", "3"), Err(AnnounceError::Version(3)));
+    let current = nix_pixie_proto::PROTOCOL_VERSION;
+    for version in [current - 1, current + 1] {
+        assert_eq!(
+            with("v", &version.to_string()),
+            Err(AnnounceError::Version(version))
+        );
+    }
     assert_eq!(with("np", "0"), Err(AnnounceError::Invalid("np")));
     assert_eq!(with("np", "100"), Err(AnnounceError::Invalid("np")));
     assert_eq!(with("id", "abcd"), Err(AnnounceError::Invalid("id")));
