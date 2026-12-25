@@ -161,7 +161,7 @@ pub async fn install(args: InstallArgs) -> Result<()> {
     };
     exit::reached(exit::Phase::Pairing);
     let step = ui::start_with("pair", search.looking(code));
-    let (endpoint, mut discovery) = shutdown.run(search.start(code)).await?;
+    let (endpoint, mut discovery, relays) = shutdown.run(search.start(code)).await?;
     let result = tokio::select! {
         biased;
         () = shutdown.wait() => Err(anyhow!("interrupted")),
@@ -176,7 +176,7 @@ pub async fn install(args: InstallArgs) -> Result<()> {
             .await?;
             exit::reached(exit::Phase::Paired);
             step.done(controller::describe_peer(&conn, &peer));
-            let link = Link::new(&endpoint, &peer, conn, stream);
+            let link = Link::new(&endpoint, relays, &peer, conn, stream);
             let result = session(&link, &peer, &metadata, &args, requested, programs, &roots).await;
             // Closing is what lets the target shut down.
             link.close().await;

@@ -28,7 +28,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::discovery::{self, Peer};
-use crate::net::{self, Stream, sanitise};
+use crate::net::{self, Relays, Stream, sanitise};
+use crate::rebind;
 
 /// How long the controller tries to get a lost connection back. The
 /// target waits about as long.
@@ -49,7 +50,8 @@ pub struct Link {
 
 /// What the link's users and its background task share.
 struct Shared {
-    endpoint: Endpoint,
+    /// Effective policy at pairing, including offline / direct-only mode.
+    relays: Relays,
     /// Where the target was found, to dial again.
     peer: Peer,
     /// The interfaces its link-local addresses are on, by index when it
@@ -66,6 +68,7 @@ struct Shared {
 /// The session as the controller knows it. Locked for a whole request,
 /// including getting the connection back meanwhile.
 struct State {
+    endpoint: Endpoint,
     conn: Connection,
     stream: Stream,
     /// Final replies received so far.
@@ -95,9 +98,15 @@ enum Failure {
 
 impl Link {
     /// The link for a connection and control stream that just paired.
-    pub fn new(endpoint: &Endpoint, peer: &Peer, conn: Connection, stream: Stream) -> Self {
+    pub fn new(
+        endpoint: &Endpoint,
+        relays: Relays,
+        peer: &Peer,
+        conn: Connection,
+        stream: Stream,
+    ) -> Self {
         let shared = Arc::new(Shared {
-            endpoint: endpoint.clone(),
+            relays,
             peer: peer.clone(),
             interfaces: discovery::interface_names(
                 peer.addrs.iter().copied(),
@@ -106,6 +115,7 @@ impl Link {
             current: watch::Sender::new(conn.clone()),
             bulk: std::sync::Mutex::new(None),
             state: Mutex::new(State {
+                endpoint: endpoint.clone(),
                 conn,
                 stream,
                 answered: 0,
@@ -134,8 +144,8 @@ impl Link {
     }
 
     /// The controller's endpoint, for connections of its own to the target.
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.shared.endpoint
+    pub async fn endpoint(&self) -> Endpoint {
+        self.shared.state.lock().await.endpoint.clone()
     }
 
     /// Copies go over `conn`, to the target's bulk endpoint, from now on.
@@ -326,6 +336,7 @@ impl Link {
         // Closing right away would drop what is still in flight.
         net::finish(&mut state.stream).await;
         state.conn.close(VarInt::from_u32(0), b"done");
+        state.endpoint.close().await;
     }
 
     async fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -435,10 +446,27 @@ impl Shared {
             debug!(%addr, "the interface came back under another index");
             routes.push(TransportAddr::Ip(addr));
         }
+        // A controller dials from an ephemeral port. Once its session has
+        // broken we can replace a dead socket without changing its identity
+        // or asking a relay that the operator never authorized.
+        if state.endpoint.is_closed()
+            || state
+                .endpoint
+                .bound_sockets()
+                .into_iter()
+                .any(rebind::vacant)
+        {
+            let secret = state.endpoint.secret_key().clone();
+            state.endpoint.close().await;
+            state.endpoint = Box::pin(net::bind(secret, 0, &self.relays))
+                .await
+                .map_err(Failure::Again)?;
+            info!("restored the controller's UDP endpoint");
+        }
         let addr = EndpointAddr::from_parts(self.peer.id, routes);
         let conn = tokio::time::timeout(
             net::CONNECT_TIMEOUT,
-            self.endpoint.connect(addr, ALPN_RESUME),
+            state.endpoint.connect(addr, ALPN_RESUME),
         )
         .await
         .map_err(|_| Failure::Again(anyhow!("timed out connecting")))?

@@ -36,6 +36,7 @@ use crate::mdns::{self, Mdns};
 use crate::net::{self, Relays, Stream};
 use crate::nixos;
 use crate::probe::Responder;
+use crate::rebind::Listener;
 use crate::relay_status::{self, Reach};
 use crate::rendezvous::Rendezvous;
 use crate::screen::{self, Shown};
@@ -246,11 +247,12 @@ async fn listen(
         advertised: None,
         rendezvous: None,
     };
+    let mut listener = Listener::new(&endpoint);
     let outcome = tokio::select! {
         r = async {
             match controller_code {
-                None => show_code(&mut announcer, shared.state, requests).await,
-                Some(code) => typed_code(&mut announcer, shared.state, code, requests).await,
+                None => show_code(&mut announcer, &mut listener, shared.state, requests).await,
+                Some(code) => typed_code(&mut announcer, &mut listener, shared.state, code, requests).await,
             }
         } => r,
         () = crate::shutdown_signal() => Ok(Outcome::Done),
@@ -263,6 +265,7 @@ async fn listen(
     }
     screen::code(None);
     screen::relay(None);
+    listener.close().await;
     endpoint.close().await;
     outcome
 }
@@ -442,6 +445,7 @@ impl Announcer<'_> {
 /// Returns when the operator asks for other relays or a controller's code.
 async fn show_code(
     announcer: &mut Announcer<'_>,
+    listener: &mut Listener,
     state: &StateDir,
     requests: &mut Requests<'_>,
 ) -> Result<Outcome> {
@@ -465,13 +469,13 @@ async fn show_code(
             println!("    {line}\n");
         }
 
-        let paired = accept_pairing(endpoint, &code, Side::OwnsCode, requests).await;
+        let paired = accept_pairing(listener, endpoint, &code, Side::OwnsCode, requests).await;
         announcer.withdraw().await;
         state.remove("code");
         screen::code(None);
         match paired? {
             Accepted::Paired(conn, stream) => {
-                if let Err(e) = session(endpoint, state, &conn, stream).await {
+                if let Err(e) = session(listener, state, &conn, stream).await {
                     warn!("session ended with an error: {e:#}");
                 }
             }
@@ -526,16 +530,24 @@ async fn nameplates_in_use(mdns: &Mdns, endpoint: &Endpoint) -> Result<Vec<u32>>
 /// code.
 async fn typed_code(
     announcer: &mut Announcer<'_>,
+    listener: &mut Listener,
     state: &StateDir,
     code: &Code,
     requests: &mut Requests<'_>,
 ) -> Result<Outcome> {
     announcer.announce(Pairing::TypedControllerCode).await?;
     screen::say("Waiting for the controller whose code was given here...");
-    let paired = accept_pairing(announcer.endpoint, code, Side::TypedCode, requests).await;
+    let paired = accept_pairing(
+        listener,
+        announcer.endpoint,
+        code,
+        Side::TypedCode,
+        requests,
+    )
+    .await;
     announcer.withdraw().await;
     match paired? {
-        Accepted::Paired(conn, stream) => session(announcer.endpoint, state, &conn, stream)
+        Accepted::Paired(conn, stream) => session(listener, state, &conn, stream)
             .await
             .map(|()| Outcome::Done),
         Accepted::Spent => Ok(Outcome::Rejected),
@@ -556,6 +568,7 @@ enum Accepted {
 /// Accepts connections until one pairs with `code`, or the operator asks
 /// for a change.
 async fn accept_pairing(
+    listener: &mut Listener,
     endpoint: &Endpoint,
     code: &Code,
     side: Side,
@@ -565,7 +578,7 @@ async fn accept_pairing(
     loop {
         requests.idle.store(true, Ordering::Relaxed);
         let incoming = tokio::select! {
-            incoming = endpoint.accept() => incoming.context("endpoint closed")?,
+            incoming = listener.accept(requests.idle) => incoming.context("endpoint closed")?,
             Some(change) = requests.changes.recv() => {
                 // Its asker gave up waiting.
                 if change.answer.is_closed() {
@@ -630,10 +643,27 @@ async fn accept_pairing(
 /// controller to come back and go on. Other controllers are refused
 /// meanwhile.
 async fn session(
-    endpoint: &Endpoint,
+    listener: &mut Listener,
     state: &StateDir,
     conn: &Connection,
     stream: Stream,
+) -> Result<()> {
+    let (comebacks, returns) = mpsc::channel(4);
+    let waiting = AtomicBool::new(false);
+    let ((), result) = tokio::join!(
+        accept_resumes(listener, &waiting, conn.remote_id(), comebacks),
+        paired_session(state, conn, stream, returns, &waiting),
+    );
+    result
+}
+
+/// The session owns the replay state, never the socket that accepted it.
+async fn paired_session(
+    state: &StateDir,
+    conn: &Connection,
+    stream: Stream,
+    mut returns: mpsc::Receiver<Connection>,
+    waiting: &AtomicBool,
 ) -> Result<()> {
     let controller = conn.remote_id();
     info!(%controller, "paired with controller");
@@ -644,8 +674,6 @@ async fn session(
         controller: Some(controller),
         ..Session::default()
     };
-    let (comebacks, mut returns) = tokio::sync::mpsc::channel(4);
-    let acceptor = tokio::spawn(accept_resumes(endpoint.clone(), controller, comebacks));
     let (mut conn, mut stream) = (conn.clone(), stream);
     let mut introduce = true;
     let result = loop {
@@ -688,8 +716,10 @@ async fn session(
                 humantime(wait)
             ));
         }
-        let Some((back, resumed)) = wait_for_resume(early, &mut returns, &session, wait).await
-        else {
+        waiting.store(true, Ordering::Relaxed);
+        let resumed = wait_for_resume(early, &mut returns, &session, wait).await;
+        waiting.store(false, Ordering::Relaxed);
+        let Some((back, resumed)) = resumed else {
             warn!(%controller, "the controller didn't come back; ending the session");
             screen::say("The controller didn't come back.");
             break Ok(());
@@ -698,7 +728,7 @@ async fn session(
         screen::say("The controller is back.");
         (conn, stream) = (back, resumed);
     };
-    acceptor.abort();
+    drop(returns);
     if result.is_ok() {
         // After `Finished` the controller leaves at once; don't wait for one
         // that vanished without saying so.
@@ -797,11 +827,19 @@ fn is_lost(conn: &Connection) -> bool {
 /// Hands the session's controller's connections to resume it over
 /// `returns`, and turns everyone else away.
 async fn accept_resumes(
-    endpoint: Endpoint,
+    listener: &mut Listener,
+    waiting: &AtomicBool,
     controller: EndpointId,
-    returns: tokio::sync::mpsc::Sender<Connection>,
+    returns: mpsc::Sender<Connection>,
 ) {
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            () = returns.closed() => return,
+            incoming = listener.accept(waiting) => match incoming {
+                Some(incoming) => incoming,
+                None => return,
+            },
+        };
         let returns = returns.clone();
         tokio::spawn(async move {
             let Ok(Ok(conn)) = tokio::time::timeout(net::CONNECT_TIMEOUT, incoming).await else {

@@ -26,6 +26,7 @@ rpassword = "7.5.5"
 rustix = { version = "1.1.6", features = [
   "event",
   "fs",
+  "net",
   "process",
   "termios",
   "time",

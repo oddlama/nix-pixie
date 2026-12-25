@@ -121,7 +121,7 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     };
     exit::reached(exit::Phase::Pairing);
     let step = ui::start_with("pair", search.looking(code));
-    let (endpoint, mut discovery) = shutdown.run(search.start(code)).await?;
+    let (endpoint, mut discovery, relays) = shutdown.run(search.start(code)).await?;
     let result = tokio::select! {
         biased;
         () = shutdown.wait() => Err(anyhow!("interrupted")),
@@ -136,7 +136,7 @@ pub async fn pair(args: PairArgs) -> Result<()> {
             .await?;
             exit::reached(exit::Phase::Paired);
             step.done(describe_peer(&conn, &peer));
-            let link = Link::new(&endpoint, &peer, conn, stream);
+            let link = Link::new(&endpoint, relays, &peer, conn, stream);
             let result = review(&link, &peer, flake.as_ref(), &args).await;
             link.close().await;
             result
@@ -349,7 +349,7 @@ impl Search<'_> {
     /// Binds the controller's endpoint and starts looking for the target:
     /// at the given hosts, or else on the local network and, if the code's
     /// nameplate is one for relays, at its rendezvous.
-    pub async fn start(&self, code: PairCode) -> Result<(Endpoint, Discovery)> {
+    pub async fn start(&self, code: PairCode) -> Result<(Endpoint, Discovery, Relays)> {
         let targets = discovery::resolve_targets(self.targets).await?;
         // A target with a short nameplate (or none) isn't at any rendezvous,
         // so don't connect to relays for it.
@@ -367,7 +367,7 @@ impl Search<'_> {
         {
             discovery.search_relays(&endpoint, nameplate, &relays);
         }
-        Ok((endpoint, discovery))
+        Ok((endpoint, discovery, relays))
     }
 }
 

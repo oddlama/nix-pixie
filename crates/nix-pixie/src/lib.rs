@@ -43,6 +43,7 @@ pub mod plan;
 pub mod preflight;
 pub mod probe;
 pub mod push;
+pub mod rebind;
 pub mod relay_status;
 pub mod rendezvous;
 pub mod roots;

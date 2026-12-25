@@ -42,7 +42,13 @@ async fn session() -> (Link, Endpoint, Connection, Stream) {
     );
     let client = client.unwrap();
     let (send, recv) = client.open_bi().await.unwrap();
-    let link = Link::new(&controller, &peer, client, tokio::io::join(recv, send));
+    let link = Link::new(
+        &controller,
+        Relays::Disabled,
+        &peer,
+        client,
+        tokio::io::join(recv, send),
+    );
     let approve = ControllerMsg::Approve { machine: None };
     link.tell(&approve).await.unwrap();
     let (send, recv) = server.accept_bi().await.unwrap();

@@ -137,9 +137,12 @@ async fn try_addr(link: &Link, addr: IpAddr) -> Result<()> {
     };
     let id = EndpointId::from_bytes(&id).context("the bulk endpoint's id")?;
     let to = EndpointAddr::from_parts(id, [TransportAddr::Ip(SocketAddr::new(addr, port))]);
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, link.endpoint().connect(to, ALPN_STORE))
-        .await
-        .map_err(|_| anyhow!("no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
+    let conn = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        link.endpoint().await.connect(to, ALPN_STORE),
+    )
+    .await
+    .map_err(|_| anyhow!("no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
     debug!(route = %net::route(&conn), "bulk connection");
     link.set_bulk(addr, conn);
     Ok(())
