@@ -90,7 +90,7 @@ or opinions.
 | Scope v1 | LAN and airgapped; targets the controller can reach by address (`--target`, e.g. a server on the internet); and targets it can't reach at all, through a relay both connect to (§1) |
 | Relays | n0's public iroh relays unless told otherwise; any `iroh-relay` can be used instead, or none |
 | Default pairing | Mode 3 (target shows code, operator types it on the controller). Mode 2 (controller shows code) also available |
-| Auto-approve | Not in v1. Match hints only pre-select a configuration; a human always approves |
+| Auto-approve | Match hints only pre-select a configuration. `--yes` explicitly authorizes unattended approval; erasing recognised data additionally requires `--wipe`. |
 | Name | nix-pixie (binary `nix-pixie`) |
 
 ## Components
@@ -110,9 +110,14 @@ flake evaluation, hooks and secret decryption running as root.
 
 - **Data plane: iroh (QUIC, endpoint = ed25519 public key).** Each connection
   is end-to-end authenticated against the pinned endpoint id. ALPNs:
-  - `nix-pixie/ctrl/1`: control messages (length-prefixed postcard), versioned
-  - `nix-pixie/store/1`: byte-stream forward to the target's store daemon
-  - `nix-pixie/log/1`: log and progress streaming
+  - `nix-pixie/ctrl/3`: control messages (length-prefixed postcard), including output and progress
+  - `nix-pixie/resume/3`: a new connection continuing an approved session
+  - `nix-pixie/store/3`: separate bulk endpoint (regular store streams share the session)
+  - `nix-pixie/rendezvous/1`: discovery, with a versioned announcement
+
+  Version 3 is incompatible with earlier disk inventories and `ExecExited`
+  replies. The agent and controller must agree before pairing. Representative
+  frame bytes and ALPNs are pinned in `nix-pixie-proto/tests/protocol.rs`.
 - **The controller never listens.** Only targets announce themselves, and the
   controller always dials. Pairing roles are about who *owns the code*, not
   who opened the connection (§2). So the operator's machine needs no open
@@ -455,8 +460,8 @@ Implemented in `crates/nix-pixie-proto/src/pair.rs`.
 - The controller sends secrets to the target only after pairing **and**
   approval.
 - MAC, DMI serial and similar matches are **hints** that pre-select a
-  configuration. They never authenticate. There is no auto-approve in v1 (see
-  [Future ideas](#future-ideas)).
+  configuration. They never authenticate. A script passing `--yes` explicitly
+  approves the paired target, including when a single match selects the machine.
 - **All data from the target is untrusted:** facter JSON, disk list, logs,
   host pubkey.
   - Enforce size limits.
@@ -560,8 +565,11 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
 - **Post-boot verification:** wait for the host and compare `ssh-keyscan`
   against the expected host key (known in both push and pull mode). Optional
   `post-reboot` hooks.
-  - Implemented: after closing the session, the controller asks every
-    address the target had for its ed25519 key (`--boot-timeout`, default
+  - Implemented: after closing the session, the controller asks the addresses
+    where the installer was reached, including link-local addresses re-scoped
+    by interface name. With an expected key it also asks newly reported IPv4
+    leases on an already shared link. This check needs an ed25519 key
+    (`--boot-timeout`, default
     600 s), on the configuration's first `services.openssh.ports` entry. It
     asks at a fixed pace (`--boot-check-interval`, default 30 s), once more
     at the deadline, and right away when the operator presses Enter, after
@@ -573,7 +581,7 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
     it may still answer while the target goes down. Any other key than the
     expected one fails at once with HOST KEY MISMATCH. In mode `none` the
     new key is reported, unverified. Skipped if the configuration doesn't
-    enable sshd. The result is `hostKey` in the JSON; exit status 1 if the
+    enable sshd. The result is `hostKey` in the JSON; exit status 6 if the
     check fails. For targets found only at a relay, see
     [Relays](#relays-targets-nobody-can-connect-to).
 - **Losing the connection** (implemented: `crates/nix-pixie/src/link.rs` on
@@ -585,7 +593,7 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
     one at a time, and both sides count the replies. The target keeps its
     last one.
   - The controller dials the target again (where it was announced, and
-    where it was last reached) with ALPN `nix-pixie/resume/1` and sends
+    where it was last reached) with ALPN `nix-pixie/resume/3` and sends
     `Resume { answered }`. The target answers `Resumed { answered }` with
     its own count, followed by its last reply if it is one ahead. With equal
     counts the request never arrived, and the controller sends it again. So
@@ -599,7 +607,12 @@ target boots ─► network (DHCP | IPv4LL | IPv6LL) ─► DNS-SD ─► pair �
     for its next request. It tries for 10 minutes, pausing 1 s, doubling up
     to 10 s.
   - The target finishes what it runs (disko, `nixos-install`, a hook's
-    program). Output meanwhile is dropped; the reply is kept. A controller
+    program). Output meanwhile is dropped; the reply is kept. `ExecExited`
+    counts all stdout and stderr bytes, including those a connection lost.
+    `Link` compares these with the received bytes, counts the reply and fails
+    the request on a mismatch. A program is not rerun to recover output.
+    Bounded requests allow an additional 45 seconds for QUIC to notice a
+    connection loss before giving up on a reply. A controller
     that comes back while the target is still busy declares the old
     connection dead (the target closes it, though it may not have noticed
     yet), and the handshake waits until the request is done.
@@ -636,7 +649,8 @@ Implemented in `crates/nix-pixie/src/ui/`, for every controller command.
 - **Questions** are asked at the bottom of the region, with the cursor after
   them. Once answered, what was shown with the question, the question and the
   answer move up into the scrollback, which so reads as a transcript of log
-  lines and decisions. At the end the region stays on the screen as the
+  lines and decisions. If the panel and prompt don't fit, print them in full
+  to scrollback before reading the answer instead of hiding any disks. At the end the region stays on the screen as the
   final summary, and the JSON result follows below it.
 - **Plain** for pipes, files and the journal: a line per step as it starts
   (`▸ Send the system (into /mnt, zfs)`), everything said printed as it
@@ -783,19 +797,18 @@ evaluates each disk's `device` (unset ones as `null`) and classifies it:
 - `--disk ROLE=DISK`: DISK is a kernel name (`nvme0n1`, `/dev/nvme0n1`), a
   `/dev/disk/by-id` name, or a serial number. Roles are checked before
   pairing when `--machine` is given.
-- Order: fixed devices, then `--disk`, then a pinned disk keeps its
-  recorded disk, then a last open role with exactly one free disk takes it.
-  Anything else asks on a terminal; under `--yes` it fails with the list of
-  candidates instead of guessing.
+- Order: fixed devices, then `--disk`, then the exact recorded by-id paths,
+  then disk selection rules, then a last open role with exactly one free disk.
+  A missing pin is not an unassigned role: only an explicit `--disk` can
+  replace it. Ambiguous choices ask on a terminal; under `--yes` they fail.
 - Never chosen: disks that are mounted or swapped (the installer's own boot
-  medium among them), read-only, or empty card readers. Exception: disks
-  nix-pixie formatted earlier during this boot of the installer. What is
-  mounted from them is that attempt's, and disko's destroy step unmounts it,
-  so reinstalling in the same session works. The agent records them in its
-  tmpfs state directory, which outlives restarts of the agent until the next
-  boot (`RuntimeDirectoryPreserve`); only the session's files (code, paired
-  controller) are cleared when it starts. Disks in use for any other reason
-  are refused with what is mounted from them.
+  medium among them), read-only, empty card readers, or disks without a
+  Linux disk sequence number. Exception for mounts: an exact match for the
+  disk, layout and mounts observed **after successful disko** on the same
+  boot. The agent records those snapshots and the Linux boot ID in its tmpfs
+  state directory, which survives agent restarts (`RuntimeDirectoryPreserve`).
+  Neither a failed attempt nor a reused kernel device name grants permission
+  to format a mounted disk.
 - Refused before building: a disk that is not being formatted but already
   carries a GPT partition label or ZFS pool name the layout creates (e.g. a
   disk from an earlier install with the same layout). disko finds its
@@ -810,9 +823,14 @@ evaluates each disk's `device` (unset ones as `null`) and classifies it:
 
 ### Order of operations
 
-Everything that can fail without touching the disks happens first:
-evaluate, choose, record pins, build the disko script **and** the system.
-Then the operator sees exactly what gets erased:
+Evaluate, choose, record pins, build the disko script **and** the system.
+The build evaluates all derivations and the configuration facts in the same
+`nix eval`, checks the complete plan (including new or removed disks), then
+builds those immutable derivations. This applies to the first attempt as
+well as retries: a hook, or another install, may have changed the checkout
+since disk selection. Pending hook files are checked against the mounts
+and ownership rules before asking permission to erase (`checks.vm-preflight`).
+The operator sees the selected devices, identifiers and recognised data:
 
 - only empty disks: `y/N`, or `--yes`
 - any disk with a partition table or signatures: `y/N` as well, since the
@@ -821,11 +839,14 @@ Then the operator sees exactly what gets erased:
   it takes `--wipe`; `--yes` alone refuses.
 
 Then the disko script (`system.build.diskoScript`, which destroys without
-prompting) goes into the installer's live store, the agent re-checks every
-disk against a fresh lsblk (defence in depth against a stale inventory or a
-confused controller) and links agnostic roles, runs disko with its output
-streamed back (the tail is shown on failure), and the system is pushed into
-`disko.rootMountPoint`.
+prompting) goes into the installer's live store. Both when preparing role
+links and immediately before spawning disko, the agent compares selected
+disks to the inventory it sent at pairing. This includes `DISK-SEQ`, by-id
+aliases, serial, size, partition geometry, signatures, UUIDs and mounts.
+It checks all disks for name clashes, probes apparently empty devices with
+`wipefs --no-act`, and checks the role links before execution. This does not
+identify arbitrary data without signatures or lock out physical hotplug.
+The system is then pushed into `disko.rootMountPoint`.
 
 ### The by-pixie path after the install
 
@@ -867,8 +888,7 @@ without a terminal, so only files work:
   can't answer it, and feeding stdin would also feed other tools' questions,
   e.g. mdadm's), `keylocation = "prompt"` (create from a file and switch
   with `postCreateHook = "zfs set keylocation=prompt <dataset>"`, as in
-  disko's own example), `additionalKeyFiles` and raw or hex ZFS keys (not
-  typeable).
+  disko's own example). Raw or hex ZFS keys need a hook.
 - Keys come from hooks first: `$PIXIE_OUT/disk-keys/<path>` is the key
   disko reads at `<path>` on the target, from hooks that run up to `disks`.
   Those can be what can't be typed: LUKS `additionalKeyFiles`, raw (32
@@ -879,24 +899,26 @@ without a terminal, so only files work:
   build runs unattended. Without a terminal, missing keys are an error;
   without hooks, that is known before pairing.
 - `RunDisko` carries the key files. The agent writes them 0400 only to tmpfs
-  or ramfs (checked against mountinfo), so they never touch a disk, runs
-  disko, and removes them whatever the outcome. `KeyFile` zeroizes its
-  contents on drop and never shows them in `Debug` output.
+  or ramfs (checked against mountinfo). After disko they stay available to
+  hooks until `Finish` or session teardown. On failure they are cleaned up
+  immediately. `KeyFile` zeroizes its contents on drop and never shows them
+  in `Debug` output. tmpfs alone does not prevent swapping.
 - The installed system asks for the passphrase on its console at boot; the
   controller says so while it waits for the host key.
 
 ### Facter in fleet mode
 
-Facter reports are per machine, so they conflict with "one config for many
-machines". In agnostic fleet configs, either skip facter (generic
-`hardware-configuration`) or store per-machine reports and pick one by match
-rule. That's a documented limitation, not a bug.
+Use `{id}` paths for per-device reports, or share a baseline with `missing`
+or `compare`. Concurrent first writers publish a complete file with an atomic
+hard link, never overwriting an existing baseline. `controller pair --flake`
+applies the same policy and exclusions, but skips a path requiring a device
+ID and reports the reason.
 
 ### Writing to the repo
 
 - pixie writes only to paths declared in config (data files, never `.nix`).
 - It runs `git add` on them, because flakes ignore untracked files.
-- It shows the diff in the TUI and **never commits**.
+- It **never commits**, but does not roll back these writes on failure or refusal.
 
 ## 6. Hooks
 
@@ -919,13 +941,13 @@ the repository, at points of the install.
   [ "build" ]` places a hook between the two, and hooks can order each
   other. Every hook comes after `approve` (it needs an approved target) and
   runs as early as its constraints allow; ties go by name. Unknown names,
-  hooks named like steps and cycles are refused before pairing.
-- **Resolved once, before pairing:** each hook is evaluated to its
-  derivation and main program (like `nix run` and `lib.getExe` pick it),
-  and all are built together. A broken hook doesn't cost the pairing code,
-  running one later costs no evaluation, and a hook that changes the
-  repository can't change what other hooks run. Hooks must be packages,
-  not apps.
+  hooks named like steps and cycles are refused as soon as the machine is known.
+- **Resolved once:** before pairing with `--machine`, otherwise after approval.
+  Evaluate each distinct installable once, at most two at a time, and build
+  all hooks together. Temporary `--out-link` prefixes retain hook programs
+  and system closures independently until the controller finishes. A hook
+  that changes the repository can't change what other hooks run. Hooks must
+  be packages, not apps.
 - **Contract:**
   - cwd: the repository (the local flake). Hooks that change it must
     `git add` what the build needs, as `agenix rekey --add-to-git` does.
@@ -964,12 +986,11 @@ the repository, at points of the install.
     fresh outputs (a mistyped PIN, a YubiKey that timed out); without a
     terminal, or when they say no, it aborts the install. Evaluating and
     building the configuration are offered again the same way, so it can be
-    fixed in another terminal while the target waits. Before building again
-    the controller evaluates the configuration's facts anew and refuses if
-    anything the install was planned with changed (disks, with the pins
-    recorded since; mounts; boot loader; platform; SSH server). The JSON result lists every hook,
-    its step and whether it ran (`--then stay` and systems without sshd
-    never reach `finish`/`boot`).
+    fixed in another terminal while the target waits. Every build checks the
+    plan again. The JSON result tracks actual hook starts, not just which
+    steps were reached. `--then stay` skips `finish` and `boot`. Finish hooks
+    run after disconnect so they can't delay shutdown. `bootCheck = "hooks"`
+    requires a hook after `boot` and bounds that group by `--boot-timeout`.
 - **Secret hygiene:** hook output never goes through a Nix build (which
   would put it in a world-readable store), is never logged, and never
   touches the target's `/nix/store`. Placed files are zeroized in memory
@@ -1120,8 +1141,9 @@ direct path to a server with a public address, without any hole punching.
        runtime directory, `ConditionPathExists=`. Settings it doesn't
        reproduce (another user, more commands, other conditions, a command
        line with anything to expand) fail the evaluation, before erasing.
-       Afterwards each path the conditions say must not exist does, or the
-       step fails and removes what it made, so the first boot starts over.
+       Afterwards all expected paths must exist, even if a unit was skipped:
+       a single existing `.auth` can suppress the whole unit. On failure the
+       script removes the tracked outputs it created, not pre-existing ones.
        lanzaboote could offer such a script itself; then this would run it.
      - Why the install and not the first boot: the first boot ran Linux
        unverified and rebooted, so a disk unlocked by hand was unlocked
