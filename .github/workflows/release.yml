@@ -24,7 +24,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  checks:
+    # Keep the relative reference until actionlint understands $/ syntax.
+    uses: ./.github/workflows/checks.yml # zizmor: ignore[self-repository]
+    permissions:
+      contents: read
+    with:
+      ref: ${{ github.event.release.tag_name || inputs.tag }}
   iso:
+    needs: checks
     name: ISO (${{ matrix.system }})
     strategy:
       fail-fast: false
