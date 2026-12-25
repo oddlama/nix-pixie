@@ -578,23 +578,15 @@ async fn review(
     } = approved;
     step.done(machine.clone().unwrap_or_default());
 
-    let report_path = flake
+    let report = flake
         .zip(machine.as_ref())
         .and_then(|((flake, metadata), machine)| {
-            let path = metadata.machines.get(machine)?.facter.report_path.clone()?;
-            Some((*flake, path))
+            let facter = &metadata.machines.get(machine)?.facter;
+            Some((*flake, facter.report_path.as_deref()?, facter))
         });
-    ui::steps(pair_steps(report_path.is_some(), !args.push.is_empty()));
-    let facter = match report_path {
-        Some((flake, path)) => {
-            let step = ui::start("facter");
-            let result = fetch_facter_report(link, flake, &path).await;
-            match &result {
-                Ok(path) => step.done(path.clone()),
-                Err(e) => step.skip(format!("{e:#}")),
-            }
-            Some(result)
-        }
+    ui::steps(pair_steps(report.is_some(), !args.push.is_empty()));
+    let facter = match report {
+        Some((flake, path, config)) => Some(fetch_facter_report(link, flake, path, config).await),
         None => None,
     };
     let pushed = if args.push.is_empty() {
@@ -625,21 +617,53 @@ async fn review(
             "root": args.store_root, "fstype": p.fstype, "paths": args.push, "seconds": p.copied.seconds,
             "via": via.map(|ip| ip.to_string()),
         })),
-        "facterReport": facter.map(|f| match f {
-            Ok(path) => serde_json::json!({ "path": path }),
-            Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
-        }),
+        "facterReport": facter,
     });
     ui::finish();
     ui::print_result(&report.to_string());
     Ok(())
 }
 
-/// Asks the target for a facter report and writes it into the flake's
-/// repository. Returns the path, relative to the flake.
-pub async fn fetch_facter_report(link: &Link, flake: &str, report_path: &str) -> Result<String> {
-    crate::facter::fetch(link, flake, report_path, crate::facter::Mode::Write, &[]).await?;
-    Ok(report_path.to_string())
+/// Pairing still returns the inventory if the optional facter step fails.
+async fn fetch_facter_report(
+    link: &Link,
+    flake: &str,
+    path: &str,
+    config: &metadata::Facter,
+) -> serde_json::Value {
+    use crate::facter::{Outcome, fetch};
+    use serde_json::json;
+
+    let step = ui::start("facter");
+    match fetch(link, flake, path, config.mode, &config.ignore).await {
+        Ok(Outcome::Written) => {
+            step.done(path);
+            json!({ "path": path })
+        }
+        Ok(Outcome::Kept) => {
+            step.done(format!("{path}, kept"));
+            json!({ "path": path, "outcome": "kept" })
+        }
+        Ok(Outcome::Compared(differences)) => {
+            if differences.is_empty() {
+                step.done(format!("{path}, the same"));
+            } else {
+                warn!(
+                    path,
+                    ?differences,
+                    "the target's hardware differs from the facter report"
+                );
+                step.done(format!("{path}, hardware differs"));
+            }
+            json!({ "path": path, "outcome": "compared", "differences": differences })
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(path, "skipping the facter report: {error}");
+            step.skip(&error);
+            json!({ "error": error })
+        }
+    }
 }
 
 /// The paired target, for the operator: its label and how we reach it.

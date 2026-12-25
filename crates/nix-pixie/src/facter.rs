@@ -49,7 +49,7 @@ pub const VOLATILE: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Written,
-    /// There was one, and it wasn't asked for.
+    /// Kept an existing report instead of replacing it.
     Kept,
     /// It was compared: what differs, as JSON pointers.
     Compared(Vec<String>),
@@ -91,31 +91,66 @@ pub async fn fetch(
     mode: Mode,
     ignore: &[String],
 ) -> Result<Outcome> {
+    fetch_with(flake, report_path, mode, ignore, request(link)).await
+}
+
+/// Applies the repository policy, polling the request only if a report is needed.
+pub async fn fetch_with(
+    flake: &str,
+    report_path: &str,
+    mode: Mode,
+    ignore: &[String],
+    request: impl Future<Output = Result<(Vec<u8>, Value)>>,
+) -> Result<Outcome> {
+    if report_path.contains(metadata::ID) {
+        bail!(
+            "facter.reportPath ({report_path}) needs a device id, but `controller pair` has none; \
+             use `controller install --id <id>` or configure a shared facter.reportPath"
+        );
+    }
     let root = metadata::local_flake_dir(flake).with_context(|| {
         format!("{flake} is not a local checkout, so the report can't be written")
     })?;
     let path = metadata::repo_path(&root, report_path)?;
-    let existing = std::fs::read(&path).ok();
-    if mode == Mode::Missing && existing.is_some() {
+    let kept = || {
         info!(path = %path.display(), "kept the facter report");
-        return Ok(Outcome::Kept);
+        Ok(Outcome::Kept)
+    };
+    let mut existing = read_report(&path)?;
+    if mode == Mode::Missing && existing.is_some() {
+        return kept();
     }
-    let (json, value) = request(link).await?;
-    if let (Mode::Compare, Some(existing)) = (mode, existing) {
-        let known: Value = serde_json::from_slice(&existing)
-            .with_context(|| format!("{} is not JSON", path.display()))?;
-        let differences = compare(&known, &value, ignore);
-        info!(path = %path.display(), differences = differences.len(), "compared the facter report");
-        return Ok(Outcome::Compared(differences));
+    let (json, value) = request
+        .await
+        .with_context(|| format!("requesting the facter report for {report_path}"))?;
+    if mode != Mode::Write && existing.is_none() {
+        // Another device may have provided the shared report while facter ran.
+        existing = read_report(&path)?;
     }
-    write(&root, &path, &json).await?;
-    Ok(Outcome::Written)
+    match (mode, existing) {
+        (Mode::Missing, Some(_)) => kept(),
+        (Mode::Compare, Some(existing)) => {
+            let known: Value = serde_json::from_slice(&existing)
+                .with_context(|| format!("{} is not JSON", path.display()))?;
+            let differences = compare(&known, &value, ignore);
+            info!(path = %path.display(), differences = differences.len(), "compared the facter report");
+            Ok(Outcome::Compared(differences))
+        }
+        (Mode::Write, _) | (_, None) => {
+            metadata::write_into_repo(&root, &path, &json).await?;
+            info!(path = %path.display(), "wrote facter report");
+            Ok(Outcome::Written)
+        }
+    }
 }
 
-async fn write(root: &Path, path: &Path, json: &[u8]) -> Result<()> {
-    metadata::write_into_repo(root, path, json).await?;
-    info!(path = %path.display(), "wrote facter report");
-    Ok(())
+fn read_report(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // A dangling symlink isn't a missing report we can replace, either.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading the facter report {}", path.display())),
+    }
 }
 
 /// Where `new` differs from `known`, as JSON pointers, leaving out fields

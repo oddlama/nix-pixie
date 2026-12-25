@@ -9,6 +9,7 @@
 let
   # The user's flake. Its `pixie` output comes from our own lib, so the
   # controller parses exactly what real flakes produce.
+  reportPath = "machines/web1/facter.json";
   pixieJson = pkgs.writeText "pixie.json" (
     builtins.toJSON (
       pixieLib.mkPixie {
@@ -21,9 +22,28 @@ let
           web1 = {
             # The target's NIC on VLAN 1 (QEMU's MAC scheme: VLAN 1, node 2).
             match.mac = [ "52:54:00:12:01:02" ];
-            facter.reportPath = "machines/web1/facter.json";
+            facter.reportPath = reportPath;
           };
           spare.match.dmiSerial = [ "no-such-serial" ];
+          web1-compare = {
+            configuration = "web1";
+            facter = {
+              inherit reportPath;
+              mode = "compare";
+              ignore = [ "ignored" ];
+            };
+          };
+          web1-missing = {
+            configuration = "web1";
+            facter = {
+              inherit reportPath;
+              mode = "missing";
+            };
+          };
+          web1-device = {
+            configuration = "web1";
+            facter.reportPath = "devices/{id}/facter.json";
+          };
         };
       }
     )
@@ -86,6 +106,14 @@ pkgs.testers.runNixOSTest {
     def next_code(old):
         target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {old}")
 
+    def pair_for_report(machine):
+        current = code()
+        report = json.loads(controller.succeed(as_alice(
+            f"nix-pixie controller pair --code {current} --flake ./infra --machine {machine} --yes"
+        )))
+        next_code(current)
+        return report["facterReport"]
+
     start_all()
 
     # Leftovers from an earlier install on the second disk.
@@ -102,7 +130,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a broken --machine fails before the code is used"):
         current = code()
         out = controller.fail(as_alice(f"nix-pixie controller pair --code {current} --flake ./infra --machine nope 2>&1"))
-        assert "has no machine `nope`; it has: spare, web1" in out, out
+        assert "has no machine `nope`; it has: spare, web1, web1-compare, web1-device, web1-missing" in out, out
         assert code() == current, "the code was used"
 
     with subtest("inventory, matching by MAC, approval, and the facter report"):
@@ -139,6 +167,23 @@ pkgs.testers.runNixOSTest {
         status = controller.succeed(as_alice("git -C infra status --porcelain"))
         assert "A  machines/web1/facter.json" in status, status
         next_code(current)
+
+    with subtest("pair keeps a shared report and compares only non-ignored fields"):
+        path = "${reportPath}"
+        known = {"sentinel": True, "ignored": True}
+        controller.succeed(f"echo '{json.dumps(known)}' > /home/alice/infra/{path}")
+        kept = pair_for_report("web1-missing")
+        assert kept == {"path": path, "outcome": "kept"}, kept
+        assert json.loads(controller.succeed(f"cat /home/alice/infra/{path}")) == known
+        compared = pair_for_report("web1-compare")
+        assert compared["path"] == path and compared["outcome"] == "compared", compared
+        assert "/sentinel" in compared["differences"] and "/ignored" not in compared["differences"], compared
+        assert json.loads(controller.succeed(f"cat /home/alice/infra/{path}")) == known
+
+    with subtest("pair cannot write a per-device report without an install id"):
+        report = pair_for_report("web1-device")
+        assert "{id}" in report["error"] and "controller install --id" in report["error"], report
+        controller.succeed("test ! -e /home/alice/infra/devices")
 
     with subtest("the operator can reject the target"):
         current = code()
