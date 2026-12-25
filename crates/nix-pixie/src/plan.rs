@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use nix_pixie_proto::inventory::Disk;
+use nix_pixie_proto::inventory::{Disk, is_valid_disk_id};
 use serde::{Deserialize, Serialize};
 
 use crate::disko::is_plain_name;
@@ -26,8 +26,8 @@ const BY_PIXIE: &str = "/dev/disk/by-pixie/";
 /// How a disko disk finds its target disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// Pinned mode. `recorded`: the disk the configuration currently names,
-    /// if it is on this target.
+    /// Pinned mode. Keep the exact path even if it is absent on this target.
+    /// Only an unrecorded role is eligible for automatic selection.
     Pinned { recorded: Option<String> },
     /// `/dev/disk/by-pixie/<role>`.
     ByRole,
@@ -141,15 +141,21 @@ pub fn slots(disko: &Disko, pinned: bool, present: &[Disk]) -> Result<Vec<Slot>>
     if disko.disks.is_empty() {
         bail!("the configuration's disko.devices.disk is empty");
     }
+    let mut names = BTreeSet::new();
+    for disk in present {
+        anyhow::ensure!(
+            names.insert(&disk.name),
+            "duplicate disk name in the inventory"
+        );
+    }
     let mut roles = BTreeSet::new();
     let mut slots = Vec::new();
     for (name, disk) in &disko.disks {
         let device = disk.device.as_deref();
         let (role, source) = if pinned {
             let recorded = device
-                .and_then(|d| d.strip_prefix(BY_ID))
-                .and_then(|id| present.iter().find(|d| d.by_id.iter().any(|b| b == id)))
-                .map(|d| d.name.clone());
+                .filter(|d| d.strip_prefix(BY_PIXIE) != Some(name.as_str()))
+                .map(str::to_owned);
             (name.clone(), Source::Pinned { recorded })
         } else {
             match device {
@@ -193,14 +199,17 @@ fn find_device<'a>(disks: &'a [Disk], device: &str) -> Result<&'a Disk> {
     let kernel_name = device
         .strip_prefix("/dev/")
         .filter(|name| is_plain_name(name));
-    let found = if let Some(id) = device.strip_prefix(BY_ID) {
-        disks.iter().find(|d| d.by_id.iter().any(|b| b == id))
-    } else if let Some(name) = kernel_name {
-        disks.iter().find(|d| d.name == name)
-    } else {
+    let id = device.strip_prefix(BY_ID).filter(|id| is_valid_disk_id(id));
+    if id.is_none() && kernel_name.is_none() {
         bail!("nix-pixie can only find disks named {BY_ID}..., {BY_PIXIE}<role> or /dev/<name>")
-    };
-    found.context("which is not on this target")
+    }
+    let mut matching = disks.iter().filter(|disk| match id {
+        Some(id) => disk.by_id.iter().any(|s| s == id),
+        None => Some(disk.name.as_str()) == kernel_name,
+    });
+    let found = matching.next().context("which is not on this target")?;
+    anyhow::ensure!(matching.next().is_none(), "{device} matches several disks");
+    Ok(found)
 }
 
 /// The disk the operator means by `spec`: a kernel name (`nvme0n1`,
@@ -350,11 +359,11 @@ pub fn resolve(
     }
     for slot in slots {
         if let Source::Pinned {
-            recorded: Some(disk),
+            recorded: Some(path),
         } = &slot.source
             && !assigned.chosen.contains_key(&slot.name)
         {
-            let disk = by_name(disk).context("the disk disappeared")?;
+            let disk = recorded_disk(disks, path, &slot.role)?;
             assigned.take(slot, disk).with_context(|| {
                 format!(
                     "{} can't go onto the disk recorded for it, {disk}; choose another with \
@@ -397,15 +406,10 @@ pub fn resolve(
                 .get(&slot.name)
                 .and_then(|name| by_name(name))
                 .context("a slot was left without a disk")?;
-            let pin = match slot.source {
-                Source::Pinned { .. } => Some(format!(
-                    "{BY_ID}{}",
-                    stable_id(disk).with_context(|| format!(
-                        "pinned mode records /dev/disk/by-id names, and {} has none; \
-                         use {BY_PIXIE}{} (agnostic mode) instead",
-                        disk.name, slot.role
-                    ))?
-                )),
+            let pin = match &slot.source {
+                Source::Pinned { recorded } => {
+                    Some(pin_path(disks, disk, recorded.as_deref(), &slot.role)?)
+                }
                 _ => None,
             };
             Ok(Choice {
@@ -418,6 +422,37 @@ pub fn resolve(
         })
         .collect::<Result<_>>()
         .map(Resolution::Done)
+}
+
+/// Never substitute a rule, a prompt or the last free disk for a missing pin.
+fn recorded_disk<'a>(disks: &'a [Disk], path: &str, role: &str) -> Result<&'a Disk> {
+    anyhow::ensure!(
+        path.starts_with(BY_ID),
+        "invalid recorded device {path} for {role}; choose a replacement with --disk {role}=..."
+    );
+    find_device(disks, path).with_context(|| {
+        format!(
+            "can't find the disk recorded for {role}, {path}; choose a replacement with --disk {role}=..."
+        )
+    })
+}
+
+/// A different alias becoming available is not a request to change a pin.
+fn pin_path(disks: &[Disk], disk: &Disk, recorded: Option<&str>, role: &str) -> Result<String> {
+    let id = recorded
+        .and_then(|path| path.strip_prefix(BY_ID))
+        .filter(|id| disk.by_id.iter().any(|s| s == id))
+        .or_else(|| stable_id(disk))
+        .with_context(|| {
+            format!(
+                "pinned mode records /dev/disk/by-id names, and {} has none; \
+             use {BY_PIXIE}{role} (agnostic mode) instead",
+                disk.name
+            )
+        })?;
+    let path = format!("{BY_ID}{id}");
+    find_device(disks, &path)?;
+    Ok(path)
 }
 
 /// Gives each open slot with a rule the one free disk that matches it.
@@ -520,6 +555,7 @@ pub fn stable_id(disk: &Disk) -> Option<&str> {
     };
     disk.by_id
         .iter()
+        .filter(|id| is_valid_disk_id(id))
         .min_by_key(|id| {
             (
                 opaque(id),

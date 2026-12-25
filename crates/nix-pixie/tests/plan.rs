@@ -165,18 +165,53 @@ fn pinned_disks_are_recorded_by_id_and_kept() {
         "vdb"
     );
 
-    // A recorded disk that is gone is chosen anew.
-    let elsewhere = disko(&[("main", Some("/dev/disk/by-id/virtio-gone"))]);
-    assert!(matches!(
-        plan(&elsewhere, true, &[]).unwrap(),
-        Resolution::Ask { .. }
-    ));
-
     let json = pins_json(&choices).unwrap();
     assert_eq!(
         String::from_utf8(json).unwrap(),
         "{\n  \"main\": \"/dev/disk/by-id/virtio-pixie-b\"\n}\n"
     );
+}
+
+#[test]
+fn missing_pins_require_an_explicit_replacement_even_with_one_free_disk_or_a_rule() {
+    let config = disko(&[("main", Some("/dev/disk/by-id/virtio-gone"))]);
+    let disks = &target()[..2];
+    let slots = slots(&config, true, disks).unwrap();
+    for rules in [
+        BTreeMap::new(),
+        BTreeMap::from([("main".into(), DiskRule::default())]),
+    ] {
+        let error = resolve(&slots, disks, &requests(&[]), &rules).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("virtio-gone") && message.contains("--disk main="),
+            "{message}"
+        );
+        let choices = done(resolve(&slots, disks, &requests(&[("main", "vdb")]), &rules).unwrap());
+        assert_eq!(
+            choices[0].pin.as_deref(),
+            Some("/dev/disk/by-id/virtio-pixie-a")
+        );
+    }
+    // Even an interactive caller must not mistake a missing pin for an open role.
+    assert!(plan(&config, true, &[]).is_err());
+}
+
+#[test]
+fn existing_pins_keep_their_exact_alias_and_must_be_unique() {
+    let path = "/dev/disk/by-id/wwn-original";
+    let config = disko(&[("main", Some(path))]);
+    let mut disks = target();
+    disks[1].by_id.push("wwn-original".into());
+    let slots = slots(&config, true, &disks).unwrap();
+    for wanted in [requests(&[]), requests(&[("main", "vdb")])] {
+        let choices = done(resolve(&slots, &disks, &wanted, &BTreeMap::new()).unwrap());
+        assert_eq!(choices[0].pin.as_deref(), Some(path));
+    }
+    disks[2].by_id.push("wwn-original".into());
+    assert!(resolve(&slots, &disks, &requests(&[]), &BTreeMap::new()).is_err());
+    assert!(nix_pixie::plan::slots(&config, false, &disks).is_err());
+    assert_eq!(stable_id(&disk("vdb", &["../invalid"])), None);
 }
 
 #[test]
