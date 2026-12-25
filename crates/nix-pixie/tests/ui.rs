@@ -11,7 +11,8 @@
 use std::time::{Duration, Instant};
 
 use nix_pixie::ui::render::{
-    SPINNER, Status, Step, View, duration, paint, render, span, truncate, width, window, wrap,
+    Rendered, SPINNER, Status, Step, View, duration, paint, render, span, truncate, width, window,
+    wrap,
 };
 use nix_pixie::ui::{Input, Serviced, Tone};
 
@@ -36,6 +37,13 @@ fn view<'a>(steps: &'a [Step], panel: &'a [String], now: Instant) -> View<'a> {
         width: 60,
         height: 24,
         colors: false,
+    }
+}
+
+fn live(v: &View<'_>) -> Vec<String> {
+    match render(v) {
+        Rendered::Live(lines) => lines,
+        Rendered::Scrollback(text) => panic!("expected a live region, got {text:?}"),
     }
 }
 
@@ -104,7 +112,7 @@ fn shows_each_state_of_a_step() {
             took: Duration::from_secs(2),
         },
     ]);
-    let lines = render(&view(&list, &[], now));
+    let lines = live(&view(&list, &[], now));
     assert_eq!(lines.len(), 6, "{lines:#?}");
     assert!(lines[0].chars().all(|c| c == '─'));
     assert_eq!(lines[1], " ▣ Step 0    1.5s");
@@ -124,7 +132,7 @@ fn a_step_waiting_for_the_operator_asks() {
     let mut v = view(&list, &panel, now);
     v.prompt = Some("Go on? [y/N] ");
     v.asking = true;
-    let lines = render(&v);
+    let lines = live(&v);
     assert_eq!(
         lines,
         [
@@ -144,7 +152,7 @@ fn every_row_fits_the_terminal() {
     let mut list = steps(&[Status::Running { since: now }]);
     list[0].detail = "x".repeat(200);
     let panel = vec!["y ".repeat(100)];
-    let lines = render(&view(&list, &panel, now));
+    let lines = live(&view(&list, &panel, now));
     assert!(lines.iter().all(|l| width(l) < 60), "{lines:#?}");
     // The panel is wrapped, not cut.
     let said: String = lines.iter().skip(3).cloned().collect();
@@ -169,7 +177,7 @@ fn long_lists_show_the_current_step() {
 
     let mut v = view(&list, &[], now);
     v.height = 12;
-    let lines = render(&v);
+    let lines = live(&v);
     assert!(lines.len() < 12, "{lines:#?}");
     assert!(lines[1].contains("earlier"), "{lines:#?}");
     assert!(lines.last().unwrap().contains("more"), "{lines:#?}");
@@ -177,25 +185,40 @@ fn long_lists_show_the_current_step() {
 }
 
 #[test]
-fn a_question_fits_even_without_room_for_the_steps() {
+fn a_question_can_drop_steps_but_not_targets_or_disks() {
     let now = Instant::now();
     let list = steps(&[Status::Running { since: now }; 5]);
-    let panel: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
+    let panel = [
+        "Paired with web1".to_string(),
+        "  main  vda serial A [HAS DATA: gpt]".to_string(),
+        "  data  vdb serial B [empty]".to_string(),
+    ];
+    let question = "Erase these disks and the data on them? [y/N] ";
     let mut v = view(&list, &panel, now);
     v.height = 6;
-    v.prompt = Some("Sure? ");
-    let lines = render(&v);
-    assert_eq!(lines.len(), 5, "{lines:#?}");
-    assert_eq!(lines.last().unwrap(), "Sure? ");
+    v.prompt = Some(question);
+    v.asking = true;
+    let lines = live(&v);
+    assert_eq!(&lines[1..4], panel);
+    assert_eq!(lines.last().unwrap(), question);
     assert!(!lines.iter().any(|l| l.contains("Step")), "{lines:#?}");
+
+    // One row too few, wrapped rows, not even room for the prompt, or
+    // unknown dimensions: the whole transcript must precede the answer.
+    for (width, height) in [(60, 5), (24, 7), (8, 2), (0, 0)] {
+        v.width = width;
+        v.height = height;
+        assert_eq!(
+            render(&v),
+            Rendered::Scrollback(format!("{}\n{question}", panel.join("\n"))),
+            "{width}x{height}"
+        );
+    }
 }
 
 #[test]
 fn nothing_to_show_draws_nothing() {
-    assert_eq!(
-        render(&view(&[], &[], Instant::now())),
-        Vec::<String>::new()
-    );
+    assert_eq!(live(&view(&[], &[], Instant::now())), Vec::<String>::new());
 }
 
 #[test]

@@ -34,7 +34,7 @@ use crate::events;
 pub use input::{Input, Serviced};
 pub use render::{Status, Step, Tone, duration, span};
 
-use render::{FRAME, View, render};
+use render::{FRAME, Rendered, View, render};
 
 static CONSOLE: OnceLock<Console> = OnceLock::new();
 static TICKER: Once = Once::new();
@@ -90,6 +90,7 @@ struct Console {
 struct State {
     steps: Vec<Step>,
     panel: Vec<String>,
+    /// While asking, `None` means the question is already in scrollback.
     prompt: Option<String>,
     asking: bool,
     /// Rows of the region on the screen. The cursor is on the last one.
@@ -225,12 +226,12 @@ impl Console {
 
     /// Whether the region is ours to draw right now.
     fn drawing(&self, s: &State) -> bool {
-        self.live() && s.suspended == 0 && !s.finished
+        self.live() && s.suspended == 0 && !s.finished && (!s.asking || s.prompt.is_some())
     }
 
-    fn region(&self, s: &State) -> Vec<String> {
+    fn push_region(&self, s: &mut State, out: &mut String) {
         let (width, height) = size();
-        render(&View {
+        let rendered = render(&View {
             steps: &s.steps,
             panel: &s.panel,
             prompt: s.prompt.as_deref(),
@@ -239,7 +240,21 @@ impl Console {
             width,
             height,
             colors: self.settings.colors,
-        })
+        });
+        match rendered {
+            Rendered::Live(lines) => {
+                push_lines(out, &lines);
+                out.push_str("\x1b[J");
+                s.drawn = lines.len();
+            }
+            Rendered::Scrollback(text) => {
+                out.push_str("\x1b[J");
+                out.push_str(&text);
+                s.panel.clear();
+                s.prompt = None;
+                s.drawn = 0;
+            }
+        }
     }
 
     /// Draws the region over itself.
@@ -247,14 +262,11 @@ impl Console {
         if !self.drawing(s) {
             return;
         }
-        let lines = self.region(s);
         let mut out = String::from(SYNC_BEGIN);
         to_top(s.drawn, &mut out);
-        push_lines(&mut out, &lines);
-        out.push_str("\x1b[J");
+        self.push_region(s, &mut out);
         out.push_str(SYNC_END);
         write(&out);
-        s.drawn = lines.len();
         s.dirty = false;
         self.work.notify_one();
     }
@@ -269,11 +281,9 @@ impl Console {
         to_top(s.drawn, &mut out);
         out.push_str("\x1b[J");
         out.push_str(&with_newline(text));
-        let lines = self.region(s);
-        push_lines(&mut out, &lines);
+        self.push_region(s, &mut out);
         out.push_str(SYNC_END);
         write(&out);
-        s.drawn = lines.len();
         s.dirty = false;
         self.work.notify_one();
     }
@@ -586,8 +596,8 @@ pub async fn ask(question: &str) -> Option<String> {
     }
     let answer = line().await;
     let mut s = console.lock();
+    s.asking = false;
     if s.prompt.take().is_some() {
-        s.asking = false;
         let mut record = std::mem::take(&mut s.panel);
         record.push(format!(
             "{}{}",

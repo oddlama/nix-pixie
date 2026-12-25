@@ -786,7 +786,11 @@ pub fn show_disk(disk: &Disk) -> String {
 fn disk_parts(disk: &Disk) -> (String, String, Option<Tone>) {
     let clean = |s: &str| sanitise(s, 128);
     let opt = |s: &Option<String>| s.as_deref().map(clean);
-    let what = [opt(&disk.transport), opt(&disk.model)]
+    let serial = opt(&disk.serial).map(|s| format!("serial {s}"));
+    let by_id = crate::plan::stable_id(disk)
+        .filter(|id| nix_pixie_proto::inventory::is_valid_disk_id(id))
+        .map(|id| format!("/dev/disk/by-id/{id}"));
+    let what = [opt(&disk.transport), opt(&disk.model), serial, by_id]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()

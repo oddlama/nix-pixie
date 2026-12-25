@@ -262,12 +262,20 @@ pub struct View<'a> {
     pub colors: bool,
 }
 
+/// A redraw, or a question too large to safely redraw in place.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rendered {
+    Live(Vec<String>),
+    /// Print the full panel and question once, letting the terminal scroll.
+    Scrollback(String),
+}
+
 /// The live region's rows, top to bottom: a rule, the steps, and if
 /// anything is said or asked, another rule and that. Every row fits the
 /// terminal's width (steps are cut, what is said is wrapped), and all of
 /// them its height (minus a row, so the top one never scrolls away), so the
 /// region can be redrawn in place.
-pub fn render(view: &View<'_>) -> Vec<String> {
+pub fn render(view: &View<'_>) -> Rendered {
     let width = if view.width == 0 { 80 } else { view.width };
     let height = if view.height == 0 { 24 } else { view.height };
     let columns = width.saturating_sub(1);
@@ -277,15 +285,25 @@ pub fn render(view: &View<'_>) -> Vec<String> {
 
     let mut said: Vec<String> = view.panel.iter().flat_map(|l| wrap(l, columns)).collect();
     if let Some(prompt) = view.prompt {
-        said.extend(wrap(&paint(prompt, Tone::Bold, view.colors), columns));
+        let prompt = paint(prompt, Tone::Bold, view.colors);
+        said.extend(wrap(&prompt, columns));
+        // Never ask for approval with part of the target or disk list hidden.
+        // Unknown dimensions aren't grounds to assume the question fits.
+        if view.width <= 1 || view.height == 0 || said.len() + 1 > available {
+            let mut text = String::new();
+            for line in view.panel {
+                let _ = writeln!(text, "{line}");
+            }
+            text.push_str(&prompt);
+            return Rendered::Scrollback(text);
+        }
     }
     if said.len() + 1 > available {
-        // Only what is said fits, and not all of it: keep its end, where a
-        // question is.
+        // A transient notice, not a question: keep its end.
         let keep = available.saturating_sub(1);
         let mut lines = vec![paint("…", Tone::Dim, view.colors)];
         lines.extend(said.split_off(said.len().saturating_sub(keep)));
-        return lines;
+        return Rendered::Live(lines);
     }
     let said_rows = if said.is_empty() { 0 } else { said.len() + 1 };
     let step_rows = available.saturating_sub(said_rows + 1);
@@ -299,7 +317,7 @@ pub fn render(view: &View<'_>) -> Vec<String> {
         lines.push(rule);
         lines.extend(said);
     }
-    lines
+    Rendered::Live(lines)
 }
 
 /// The steps, in at most `rows` lines: around the current step if they

@@ -144,6 +144,7 @@ pkgs.testers.runNixOSTest {
         current = code()
         out = controller.fail(as_alice(f"echo n | nix-pixie controller pair --code {current} --flake ./infra 2>&1"))
         assert "Approve this machine?" in out and "HAS DATA: gpt, ext4" in out, out
+        assert "serial pixie-data" in out and "/dev/disk/by-id/virtio-pixie-data" in out, out
         assert "rejected" in out, out
         target.wait_until_succeeds("journalctl -u nix-pixie-agent | grep -F 'rejected by the controller'")
         next_code(current)

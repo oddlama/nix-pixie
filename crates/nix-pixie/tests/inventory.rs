@@ -9,8 +9,9 @@
 
 use std::collections::HashMap;
 
+use nix_pixie::controller::{describe_disk, show_disk};
 use nix_pixie::inventory::*;
-use nix_pixie_proto::inventory::{Firmware, Nic};
+use nix_pixie_proto::inventory::{Disk, Firmware, Nic};
 use serde_json::Value;
 
 #[test]
@@ -54,6 +55,28 @@ fn parses_lsblk() {
         "control characters stripped"
     );
     assert!(!nvme.rotational && nvme.read_only && !nvme.in_use() && !nvme.has_data());
+}
+
+#[test]
+fn disk_choices_show_stable_identifiers_without_trusting_terminal_input() {
+    let mut disk = Disk {
+        name: "sda".into(),
+        size_bytes: 1 << 30,
+        model: Some("SSD".into()),
+        serial: Some("A\x1b\u{202e}42".into()),
+        by_id: vec!["wwn-123".into(), "ata-SSD_A42".into()],
+        partition_table: Some("gpt".into()),
+        ..Disk::default()
+    };
+    for description in [describe_disk(&disk), show_disk(&disk)] {
+        assert!(description.contains("serial A42"), "{description}");
+        assert!(description.contains("/dev/disk/by-id/ata-SSD_A42"));
+        assert!(description.ends_with("[HAS DATA: gpt]"));
+    }
+    disk.serial = None;
+    assert!(show_disk(&disk).contains("ata-SSD_A42"));
+    disk.by_id = vec!["bad\x1b[2J".into()];
+    assert_eq!(show_disk(&disk), "sda 1.0 GiB SSD [HAS DATA: gpt]");
 }
 
 #[test]
