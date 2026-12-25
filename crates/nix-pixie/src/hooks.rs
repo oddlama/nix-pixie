@@ -495,6 +495,16 @@ impl Runner {
             }
             self.seen_host_key = Some(key);
         }
+        // Hooks can run in the caller's directory for a non-local flake.
+        // That fallback is never a destination for repository writes.
+        if !outputs.encrypted.is_empty()
+            && metadata::local_flake_dir(&self.context.flake).as_ref() != Some(&self.dir)
+        {
+            bail!(
+                "hook {name}: encrypted/ requires a local checkout of {}",
+                self.context.flake
+            );
+        }
         for secret in &outputs.encrypted {
             let path = secret.path.trim_start_matches('/');
             let file = metadata::repo_path(&self.dir, path)?;

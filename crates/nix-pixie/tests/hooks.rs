@@ -208,6 +208,42 @@ async fn cancelling_a_running_hook_removes_its_private_directory() {
 }
 
 #[tokio::test]
+async fn encrypted_outputs_only_go_into_the_local_checkout() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = private_ram_dir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut runner = runner(
+        &root,
+        &[(
+            "recover",
+            Step::Build,
+            r#"mkdir -p "$PIXIE_OUT/encrypted/keys"
+               echo recovery > "$PIXIE_OUT/encrypted/keys/host.age""#,
+        )],
+    );
+    let recipient = age::x25519::Identity::generate().to_public();
+    runner.encrypt_to(vec![recipient.to_string()]);
+    runner.context.flake = "github:owner/infra".into();
+    assert!(runner.after(Step::Build, None).await.is_err());
+    let keys = root.join("keys");
+    assert!(!keys.exists());
+
+    let outside = private_ram_dir().unwrap();
+    fs::write(root.join("flake.nix"), "{}").unwrap();
+    runner.context.flake = root.to_str().unwrap().into();
+    symlink(outside.path(), &keys).unwrap();
+    assert!(runner.after(Step::Build, None).await.is_err());
+    assert!(!outside.path().join("host.age").exists());
+
+    fs::remove_file(&keys).unwrap();
+    runner.after(Step::Build, None).await.unwrap();
+    let encrypted = fs::read(keys.join("host.age")).unwrap();
+    assert!(encrypted.starts_with(b"age-encryption.org/v1"));
+}
+
+#[tokio::test]
 async fn pre_erase_checks_mounts_without_consuming_the_files() {
     use nix_pixie::system::Mount;
 
