@@ -81,16 +81,13 @@ fn target_msg_since(message: &TargetMsg) -> u32 {
     }
 }
 
-fn wire<T>(message: T, bytes: &str)
+fn wire<T>(message: &T, bytes: &str)
 where
     T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug + Eq,
 {
+    assert_eq!(hex::encode(&postcard::to_allocvec(message).unwrap()), bytes);
     assert_eq!(
-        hex::encode(&postcard::to_allocvec(&message).unwrap()),
-        bytes
-    );
-    assert_eq!(
-        postcard::from_bytes::<T>(&hex::decode(bytes).unwrap()).unwrap(),
+        &postcard::from_bytes::<T>(&hex::decode(bytes).unwrap()).unwrap(),
         message
     );
 }
@@ -100,9 +97,9 @@ fn version_three_control_frames() {
     assert_eq!(PROTOCOL_VERSION, 3);
     let clock = ControllerMsg::SetClock { unix_ms: 300 };
     assert_eq!(controller_msg_since(&clock), 2);
-    wire(clock, "10ac02");
+    wire(&clock, "10ac02");
     wire(
-        ControllerMsg::PrepareDisks {
+        &ControllerMsg::PrepareDisks {
             disks: vec![DiskAssignment {
                 role: "r".into(),
                 device: "sda".into(),
@@ -112,8 +109,8 @@ fn version_three_control_frames() {
         },
         "040101720373646101010170",
     );
-    wire(ControllerMsg::Resume { answered: 19 }, "0d13");
-    wire(TargetMsg::Resumed { answered: 20 }, "1714");
+    wire(&ControllerMsg::Resume { answered: 19 }, "0d13");
+    wire(&TargetMsg::Resumed { answered: 20 }, "1714");
     let exit = TargetMsg::ExecExited {
         code: Some(1),
         bytes: ExecBytes {
@@ -122,9 +119,9 @@ fn version_three_control_frames() {
         },
     };
     assert_eq!(target_msg_since(&exit), PROTOCOL_VERSION);
-    wire(exit, "150102ac0207");
+    wire(&exit, "150102ac0207");
     wire(
-        StreamRequest::Zstd(Box::new(StreamRequest::LiveStore)),
+        &StreamRequest::Zstd(Box::new(StreamRequest::LiveStore)),
         "0201",
     );
 }
@@ -160,7 +157,7 @@ fn version_three_inventory_includes_nics_and_disk_identity() {
     let message = TargetMsg::Inventory(Box::new(inventory));
     assert_eq!(target_msg_since(&message), PROTOCOL_VERSION);
     wire(
-        message,
+        &message,
         concat!(
             "0100000000000000000000000000000001016e016d010100c0000201",
             "01037664612a0102696480200000000000000103677074010174",
