@@ -199,6 +199,12 @@
                   package = config.packages.default;
                   agentModule = ./nix/nixos/agent.nix;
                 };
+                vm-preflight = import ./nix/tests/preflight.nix {
+                  inherit pkgs;
+                  inherit (inputs) nixpkgs disko;
+                  package = config.packages.default;
+                  agentModule = ./nix/nixos/agent.nix;
+                };
                 vm-disko = import ./nix/tests/disko.nix {
                   inherit pkgs;
                   inherit (inputs) nixpkgs disko;
