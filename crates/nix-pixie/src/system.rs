@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tracing::info;
 
 use crate::metadata::PrepareKeys;
+use crate::roots::BuildRoots;
 use crate::{nix, nixlog, ui};
 
 /// What the controller needs to know before building: evaluated without
@@ -414,7 +415,12 @@ impl Configuration {
 
     /// Only build the immutable derivations from the evaluation whose facts
     /// matched the plan, on the very first attempt as well as on retries.
-    pub async fn build(&self, planned: &Facts, prepare: PrepareKeys) -> Result<Built> {
+    pub async fn build(
+        &self,
+        planned: &Facts,
+        prepare: PrepareKeys,
+        roots: &BuildRoots,
+    ) -> Result<Built> {
         /// The plan and the programs implementing it, from one flake snapshot.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -448,12 +454,15 @@ impl Configuration {
         })?;
         drvs.facts.check_plan(planned, &self.name)?;
         let mut command = nix::command();
-        command.args(["build", "--no-link", "--json"]).args(
-            [&drvs.disko_script, &drvs.toplevel]
-                .into_iter()
-                .chain(drvs.secure_boot_keys.as_ref())
-                .map(|drv| format!("{drv}^out")),
-        );
+        command
+            .args(["build", "--json", "--out-link"])
+            .arg(roots.system_link())
+            .args(
+                [&drvs.disko_script, &drvs.toplevel]
+                    .into_iter()
+                    .chain(drvs.secure_boot_keys.as_ref())
+                    .map(|drv| format!("{drv}^out")),
+            );
         let output = nixlog::run(command).await.context("running `nix build`")?;
         if !output.status.success() {
             bail!(

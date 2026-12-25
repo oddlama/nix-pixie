@@ -45,6 +45,7 @@ pub mod probe;
 pub mod push;
 pub mod relay_status;
 pub mod rendezvous;
+pub mod roots;
 pub mod screen;
 pub mod secrets;
 pub mod serial;

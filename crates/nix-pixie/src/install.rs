@@ -34,6 +34,7 @@ use crate::persist;
 use crate::plan::{self, Choice, Resolution};
 use crate::preflight;
 use crate::push;
+use crate::roots::BuildRoots;
 use crate::secrets;
 use crate::system::{
     Boot, Built, Configuration, Disko, Facts, Mount, SECURE_BOOT_KEYS_PROGRAM, Ssh,
@@ -126,6 +127,8 @@ pub async fn install(args: InstallArgs) -> Result<()> {
         .map_or_else(|| args.flake.clone(), |dir| dir.display().to_string());
     let step = ui::start_with("check", flake);
     let metadata = metadata::load(&args.flake).await?;
+    // These links belong to the whole install, including post-boot hooks.
+    let roots = BuildRoots::new()?;
     let programs = if let Some(name) = &args.machine {
         let machine = machine(&metadata, &args.flake, name)?;
         ui::steps(step_list(&args, Known::machine(machine)));
@@ -167,7 +170,7 @@ pub async fn install(args: InstallArgs) -> Result<()> {
             exit::reached(exit::Phase::Paired);
             step.done(controller::describe_peer(&conn, &peer));
             let link = Link::new(&endpoint, &peer, conn, stream);
-            let result = session(&link, &peer, &metadata, &args, requested, programs).await;
+            let result = session(&link, &peer, &metadata, &args, requested, programs, &roots).await;
             // Closing is what lets the target shut down.
             link.close().await;
             result
@@ -769,8 +772,9 @@ async fn session(
     args: &InstallArgs,
     requested: BTreeMap<String, String>,
     programs: Option<BTreeMap<String, PathBuf>>,
+    roots: &BuildRoots,
 ) -> Result<Installed> {
-    let plan = prepare(link, peer, metadata, args, requested, programs).await?;
+    let plan = prepare(link, peer, metadata, args, requested, programs, roots).await?;
     apply(link, peer, args, plan).await
 }
 
@@ -808,6 +812,7 @@ async fn prepare(
     args: &InstallArgs,
     mut requested: BTreeMap<String, String>,
     programs: Option<BTreeMap<String, PathBuf>>,
+    roots: &BuildRoots,
 ) -> Result<Plan> {
     let step = ui::start("approve");
     let Approved {
@@ -888,6 +893,7 @@ async fn prepare(
         &configuration,
         &planned_facts(&facts, &choices),
         machine.secure_boot.prepare_keys,
+        roots,
     )
     .await?;
     hooks.context.system = Some(built.toplevel.clone());
@@ -963,12 +969,13 @@ async fn build(
     configuration: &Configuration,
     planned: &Facts,
     prepare: metadata::PrepareKeys,
+    roots: &BuildRoots,
 ) -> Result<Built> {
     ui::retrying(
         &format!("Build nixosConfigurations.{}", configuration.name()),
         async || {
             let step = ui::start("build");
-            let built = configuration.build(planned, prepare).await?;
+            let built = configuration.build(planned, prepare, roots).await?;
             step.done("");
             Ok(built)
         },
