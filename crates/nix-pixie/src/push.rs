@@ -35,6 +35,8 @@ pub struct PushReport {
 /// What one `nix copy` to the target did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Copied {
+    /// The successful attempt's bulk address, `None` for the session.
+    pub via: Option<IpAddr>,
     pub seconds: f64,
     /// How much was copied, for the operator (empty if nothing was).
     pub what: String,
@@ -196,13 +198,18 @@ pub async fn prepare_disk_store(link: &Link, root: &str) -> Result<String> {
 /// on the running step. If the connection is lost meanwhile, the copy
 /// starts over once it is back, skipping what arrived.
 pub async fn send(link: &Link, request: &StreamRequest, paths: &[String]) -> Result<Copied> {
-    link.on_bulk_connection(async |conn| copy(conn, request, paths).await)
+    link.on_bulk_connection(async |conn, via| copy(conn, via, request, paths).await)
         .await
 }
 
 /// Runs `nix copy` for `paths` into the target store `request` names, over
 /// `conn`.
-async fn copy(conn: &Connection, request: &StreamRequest, paths: &[String]) -> Result<Copied> {
+async fn copy(
+    conn: &Connection,
+    via: Option<IpAddr>,
+    request: &StreamRequest,
+    paths: &[String],
+) -> Result<Copied> {
     // Private: the target's daemon runs as root and trusts whoever connects.
     let dir = private_dir()?;
     let socket = dir.join("store.sock");
@@ -234,7 +241,7 @@ async fn copy(conn: &Connection, request: &StreamRequest, paths: &[String]) -> R
     } else {
         info!(seconds, copied = what, "pushed");
     }
-    Ok(Copied { seconds, what })
+    Ok(Copied { via, seconds, what })
 }
 
 /// Connects every client of the local socket to a new stream of the kind

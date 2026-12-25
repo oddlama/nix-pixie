@@ -56,6 +56,29 @@ async fn request(stream: &mut Stream) -> ControllerMsg {
 }
 
 #[tokio::test]
+async fn a_bulk_retry_reports_the_path_that_finished_the_copy() {
+    let (link, _target, _server, _stream) = session().await;
+    let (bulk, _bulk_target, _bulk_server, _bulk_stream) = session().await;
+    let addr = Ipv4Addr::LOCALHOST.into();
+    link.set_bulk(addr, bulk.connection());
+    let mut attempts = Vec::new();
+    let used = link
+        .on_bulk_connection(async |conn, via| {
+            attempts.push(via);
+            if conn.stable_id() == bulk.connection().stable_id() {
+                conn.close(VarInt::from_u32(0), b"path lost");
+                anyhow::bail!("copy interrupted");
+            }
+            assert_eq!(conn.stable_id(), link.connection().stable_id());
+            Ok(via)
+        })
+        .await
+        .unwrap();
+    assert_eq!(attempts, [Some(addr), None]);
+    assert_eq!(used, None);
+}
+
+#[tokio::test]
 async fn short_requests_wait_for_transport_loss_without_restarting_a_frame() {
     let (link, _target, _server, mut stream) = session().await;
     let limit = Duration::from_millis(10);

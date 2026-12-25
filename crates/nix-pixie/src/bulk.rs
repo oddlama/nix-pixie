@@ -89,11 +89,11 @@ pub fn candidates(nics: &[Nic], session: Option<IpAddr>) -> Vec<IpAddr> {
 }
 
 /// Opens the bulk path `--bulk-via` asks for, if it can: the link's store
-/// copies go there from now on. Returns its address, for the report; `None`
-/// over the session's connection.
-pub async fn open(link: &Link) -> Result<Option<IpAddr>> {
+/// copies try that address first. The path a copy finishes over is recorded
+/// in [`crate::push::Copied`].
+pub async fn open(link: &Link) -> Result<()> {
     let addrs = match via() {
-        Via::Session => return Ok(None),
+        Via::Session => return Ok(()),
         Via::Addr(addr) => vec![addr],
         Via::Auto => {
             let session = match net::route(&link.connection()) {
@@ -103,7 +103,7 @@ pub async fn open(link: &Link) -> Result<Option<IpAddr>> {
             let found = candidates(&target_nics(link).await?, session);
             if found.is_empty() {
                 info!("the target has no address on another network: copying over the session's");
-                return Ok(None);
+                return Ok(());
             }
             found
         }
@@ -112,13 +112,13 @@ pub async fn open(link: &Link) -> Result<Option<IpAddr>> {
         match try_addr(link, addr).await {
             Ok(()) => {
                 info!(%addr, "copying to the target over {addr}, the session's path aside");
-                return Ok(Some(addr));
+                return Ok(());
             }
             Err(e) => warn!(%addr, "no bulk path to the target there: {e:#}"),
         }
     }
     info!("copying over the session's path");
-    Ok(None)
+    Ok(())
 }
 
 /// Has the target open its bulk endpoint at `addr`, and connects to it.
@@ -141,7 +141,7 @@ async fn try_addr(link: &Link, addr: IpAddr) -> Result<()> {
         .await
         .map_err(|_| anyhow!("no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
     debug!(route = %net::route(&conn), "bulk connection");
-    link.set_bulk(conn);
+    link.set_bulk(addr, conn);
     Ok(())
 }
 

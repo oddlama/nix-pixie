@@ -9,6 +9,7 @@
 //! arrived is sent again.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,7 +60,7 @@ struct Shared {
     current: watch::Sender<Connection>,
     /// A connection to the target's bulk endpoint, for store copies (see
     /// [`crate::bulk`]).
-    bulk: std::sync::Mutex<Option<Connection>>,
+    bulk: std::sync::Mutex<Option<(IpAddr, Connection)>>,
 }
 
 /// The session as the controller knows it. Locked for a whole request,
@@ -138,9 +139,9 @@ impl Link {
     }
 
     /// Copies go over `conn`, to the target's bulk endpoint, from now on.
-    pub fn set_bulk(&self, conn: Connection) {
+    pub fn set_bulk(&self, addr: IpAddr, conn: Connection) {
         if let Ok(mut bulk) = self.shared.bulk.lock()
-            && let Some(old) = bulk.replace(conn)
+            && let Some((_, old)) = bulk.replace((addr, conn))
         {
             old.close(VarInt::from_u32(0), b"replaced");
         }
@@ -148,9 +149,10 @@ impl Link {
 
     /// Runs `op` with the bulk connection if there is one, and with the
     /// session's ([`Self::on_connection`]) if not, or once it broke.
+    /// Each attempt gets its bulk address, `None` over the session.
     pub async fn on_bulk_connection<T>(
         &self,
-        mut op: impl AsyncFnMut(&Connection) -> Result<T>,
+        mut op: impl AsyncFnMut(&Connection, Option<IpAddr>) -> Result<T>,
     ) -> Result<T> {
         let bulk = self
             .shared
@@ -158,9 +160,9 @@ impl Link {
             .lock()
             .ok()
             .and_then(|bulk| bulk.clone())
-            .filter(|conn| conn.close_reason().is_none());
-        if let Some(conn) = bulk {
-            match op(&conn).await {
+            .filter(|(_, conn)| conn.close_reason().is_none());
+        if let Some((addr, conn)) = bulk {
+            match op(&conn, Some(addr)).await {
                 Ok(done) => return Ok(done),
                 Err(e) if conn.close_reason().is_some() => {
                     warn!("the bulk path to the target broke ({e:#}); copying over the session's");
@@ -171,7 +173,7 @@ impl Link {
                 Err(e) => return Err(e),
             }
         }
-        self.on_connection(op).await
+        self.on_connection(async |conn| op(conn, None).await).await
     }
 
     /// Reads the target's hello and inventory, the first two messages after
@@ -317,7 +319,7 @@ impl Link {
     /// Ends the session: the target shuts down if it was asked to.
     pub async fn close(self) {
         self.keeper.abort();
-        if let Some(bulk) = self.shared.bulk.lock().ok().and_then(|mut b| b.take()) {
+        if let Some((_, bulk)) = self.shared.bulk.lock().ok().and_then(|mut b| b.take()) {
             bulk.close(VarInt::from_u32(0), b"done");
         }
         let mut state = self.shared.state.lock().await;

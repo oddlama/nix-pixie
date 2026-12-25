@@ -1179,7 +1179,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     hooks_after(&mut hooks, Step::Format, link, None).await?;
     place_files(link, &root, &mut hooks, &mounts, &configuration).await?;
 
-    let bulk = bulk::open(link).await?;
+    bulk::open(link).await?;
     let sent: Vec<String> = std::iter::once(&built.toplevel)
         .chain(&built.secure_boot_keys)
         .cloned()
@@ -1215,7 +1215,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
     if let Some(id) = &hooks.context.id {
         report.insert("id".into(), id.clone().into());
     }
-    if let Some(addr) = bulk {
+    if let Some(addr) = copied.via {
         report.insert("pushVia".into(), addr.to_string().into());
     }
     let enrollment = enrollment(&boot, staged, &mut report)?;

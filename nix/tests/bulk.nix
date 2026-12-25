@@ -130,6 +130,8 @@ pkgs.testers.runNixOSTest {
         output = controller.succeed("cat /tmp/cut.log")
         assert controller.succeed("systemctl show -P Result cut").strip() == "success", output
         assert "the bulk path to the target broke" in output, output
+        report = json.loads(controller.succeed("cat /tmp/cut.json"))
+        assert report["push"]["via"] is None, report["push"]
         target.succeed("nix-store --store /mnt --check-validity ${blob}")
         next_code(current)
   '';
