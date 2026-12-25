@@ -361,9 +361,12 @@ and pinned disks don't need the module.
 
 A recorded disk that is missing is **never** replaced automatically, not even
 with `--yes --wipe`. To replace one deliberately, name the replacement with
-`--disk main=…`. For an unassigned role, if exactly one disk is free for the
-last open role, it is taken. Otherwise
-nix-pixie asks, or you pass `--disk main=nvme0n1` (a kernel name, a
+`--disk main=…`. If Nix didn't see all the pins in `disks.json` (for example,
+the file isn't tracked by Git), nix-pixie stops rather than overwriting them.
+Review the file and `git add` it before retrying.
+
+For an unassigned role, if exactly one disk is free for the last open role, it
+is taken. Otherwise nix-pixie asks, or you pass `--disk main=nvme0n1` (a kernel name, a
 `/dev/disk/by-id` name or a serial number). Disks that are in use, like the
 installer's own USB stick, aren't offered. The exception is an exact match for
 a disk and mounts left by a successful disko run during this installer boot.

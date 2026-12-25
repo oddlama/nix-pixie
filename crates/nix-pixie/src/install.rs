@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -915,7 +916,7 @@ async fn prepare(
     plan::check_name_clashes(&plan::created_names(&disko), &formatting, &inventory.disks)
         .map_err(|reason| anyhow!(reason))?;
     if let Some(file) = &machine.disks.file {
-        record_pins(&configuration, &args.flake, file, &choices).await?;
+        record_pins(&configuration, &args.flake, file, &disko, &choices).await?;
     }
     step.done(
         choices
@@ -1924,14 +1925,54 @@ async fn record_pins(
     configuration: &Configuration,
     flake: &str,
     file: &str,
+    planned: &Disko,
     choices: &[Choice],
 ) -> Result<()> {
-    let root = repo_root(flake)?;
-    let path = metadata::repo_path(&root, file)?;
-    metadata::write_into_repo(&root, &path, &plan::pins_json(choices)?).await?;
+    publish_pins(&repo_root(flake)?, file, planned, choices).await?;
     info!(file, "recorded the chosen disks");
     let disko = disko_of(configuration).await?;
     plan::verify_pins(&disko, choices, file)
+}
+
+/// Git flakes omit untracked files. A placeholder from Nix is not evidence
+/// that the checkout has no pins. Also reject a concurrent first install or
+/// changes made while waiting for the operator to choose disks.
+pub async fn publish_pins(
+    root: &Path,
+    file: &str,
+    planned: &Disko,
+    choices: &[Choice],
+) -> Result<()> {
+    let path = metadata::repo_path(root, file)?;
+    let json = plan::pins_json(choices)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                metadata::create_in_repo(root, &path, &json).await?,
+                "{file} appeared during disk selection; review the pins and start over"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("checking the disk pins in {file}")),
+        Ok(meta) => anyhow::ensure!(meta.is_file(), "{file} is not a regular disk pin file"),
+    }
+    let lock = std::fs::File::open(&path).with_context(|| format!("opening {file}"))?;
+    lock.try_lock()
+        .with_context(|| format!("locking {file} to update the disk pins"))?;
+    // An earlier writer may already have published a new inode.
+    let held = lock
+        .metadata()
+        .with_context(|| format!("checking the locked {file}"))?;
+    let current = path
+        .symlink_metadata()
+        .with_context(|| format!("checking {file}"))?;
+    anyhow::ensure!(
+        held.dev() == current.dev() && held.ino() == current.ino(),
+        "{file} changed while locking it; review the pins and start over"
+    );
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {file}"))?;
+    plan::check_pin_file(planned, file, &bytes)?;
+    metadata::write_into_repo(root, &path, &json).await
 }
 
 /// Shows what gets erased and asks, unless the flags already answered.

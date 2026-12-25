@@ -50,6 +50,82 @@ fn tail_is_bounded() {
     assert!(tail.lines(2).len() < 70 * 1024);
 }
 
+#[tokio::test]
+async fn unseen_or_changed_pins_are_never_overwritten() {
+    use nix_pixie::plan::Choice;
+    use nix_pixie::state::private_dir;
+    use nix_pixie::system::{Disko, DiskoDisk, Encryption};
+    use std::fs;
+
+    let checkout = private_dir().unwrap();
+    let root = checkout.path();
+    let file = "machines/web1/disks.json";
+    let path = root.join(file);
+    let config = |device: &str| Disko {
+        root_mount_point: "/mnt".into(),
+        disks: [(
+            "main".into(),
+            DiskoDisk {
+                device: Some(device.into()),
+                part_labels: vec![],
+            },
+        )]
+        .into(),
+        by_pixie_links: false,
+        zpools: vec![],
+        encryption: Encryption::default(),
+    };
+    let chosen = |id: &str| {
+        [Choice {
+            name: "main".into(),
+            role: "main".into(),
+            disk: "vdb".into(),
+            pin: Some(format!("/dev/disk/by-id/{id}")),
+            link: false,
+        }]
+    };
+    let empty = config("/dev/disk/by-pixie/main");
+    let pinned = config("/dev/disk/by-id/old");
+    publish_pins(root, file, &empty, &chosen("old"))
+        .await
+        .unwrap();
+    let old = fs::read(&path).unwrap();
+    let error = publish_pins(root, file, &empty, &chosen("new"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("git add"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), old);
+    let lock = fs::File::open(&path).unwrap();
+    lock.try_lock().unwrap();
+    assert!(
+        publish_pins(root, file, &pinned, &chosen("new"))
+            .await
+            .is_err()
+    );
+    drop(lock);
+    publish_pins(root, file, &pinned, &chosen("new"))
+        .await
+        .unwrap();
+    assert!(
+        publish_pins(root, file, &pinned, &chosen("other"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        nix_pixie::plan::pins_json(&chosen("new")).unwrap()
+    );
+    for invalid in ["{", r#"{"extra":"/dev/disk/by-id/extra"}"#] {
+        fs::write(&path, invalid).unwrap();
+        assert!(
+            publish_pins(root, file, &pinned, &chosen("new"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
 #[test]
 fn every_build_must_match_the_planned_disks_after_pinning() {
     use nix_pixie::install::planned_facts;

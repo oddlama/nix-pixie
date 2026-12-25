@@ -637,6 +637,23 @@ pub fn pins_json(choices: &[Choice]) -> Result<Vec<u8>> {
     Ok(json)
 }
 
+/// Every existing pin must have participated in disk selection, even when
+/// an explicit replacement was requested. Never silently drop an old role.
+pub fn check_pin_file(disko: &Disko, file: &str, bytes: &[u8]) -> Result<()> {
+    let pins: BTreeMap<String, String> = serde_json::from_slice(bytes)
+        .with_context(|| format!("reading the disk pins in {file}"))?;
+    for (name, path) in pins {
+        let evaluated = disko.disks.get(&name).and_then(|d| d.device.as_ref());
+        anyhow::ensure!(
+            path.strip_prefix(BY_ID).is_some_and(is_valid_disk_id) && evaluated == Some(&path),
+            "{file} records {name} = {path:?}, but that pin was not used when planning. \
+             Check the file, `git add` it and make sure the configuration reads it with \
+             nix-pixie.lib.pinnedDisk before trying again"
+        );
+    }
+    Ok(())
+}
+
 /// After recording the pins, the configuration must use them.
 pub fn verify_pins(disko: &Disko, choices: &[Choice], file: &str) -> Result<()> {
     for choice in choices {
