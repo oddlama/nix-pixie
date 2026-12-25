@@ -1,5 +1,5 @@
 # Planning and building can see different checkouts. Exercise the real Nix
-# evaluations with two disposable disks; neither may get a partition table.
+# evaluations with two disposable disks; neither may receive any writes.
 {
   pkgs,
   package,
@@ -9,15 +9,26 @@
 }:
 let
   flake = import ./user-flake.nix { inherit pkgs nixpkgs disko; } {
-    target = "minimal.nix";
+    target = "preflight.nix";
     configurations.web1.disks.main = {
       device = ''if builtins.pathExists ./changed-disk then "/dev/disk/by-id/virtio-pixie-b" else "/dev/disk/by-id/virtio-pixie-a"'';
       built = "/dev/disk/by-id/virtio-pixie-b";
     };
     packages = "preflight-hooks.nix";
     machines = ''
-      {
-        web1.hooks.change = { command = "change-disk"; after = [ "disks" ]; before = [ "build" ]; };
+      let
+        change = marker: {
+          command = "change-plan";
+          args = [ marker ];
+          after = [ "disks" ];
+          before = [ "build" ];
+        };
+      in {
+        web1.hooks.change = change "changed-disk";
+        grub = {
+          configuration = "web1";
+          hooks.change = change "changed-grub";
+        };
         missing-check = {
           configuration = "web1";
           match.mac = [ "52:54:00:12:01:02" ];
@@ -62,6 +73,12 @@ pkgs.testers.runNixOSTest {
     target.wait_for_unit("nix-pixie-agent.service")
     ${flake.setupScript}
 
+    # A boot sector write need not leave a filesystem or partition table.
+    def writes():
+        return target.succeed("awk '{print $7, $14}' /sys/block/vd[bc]/stat")
+
+    before = writes()
+
     def refused(args, reason):
         target.wait_for_file("/run/nix-pixie/code")
         code = target.succeed("cat /run/nix-pixie/code").strip()
@@ -72,6 +89,7 @@ pkgs.testers.runNixOSTest {
         )
         assert status == 4 and reason in out, (status, out)
         assert "This erases everything" not in out, out
+        assert writes() == before, "sectors written or discarded"
         assert not target.succeed("lsblk -dnro PTTYPE,FSTYPE /dev/vdb /dev/vdc").strip()
         target.wait_until_succeeds(f'test -s /run/nix-pixie/code && test "$(cat /run/nix-pixie/code)" != {code}')
 
@@ -84,5 +102,13 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a hook file on a transient mount fails before erasure"):
         refused("--machine hidden --then stay", "/run/lost")
+
+    with subtest("the first build must use the planned GRUB devices"):
+        # changed-disk selected vdc. The next hook adds vdb only to GRUB.
+        refused("--machine grub --then stay", "GRUB devices changed since planning")
+        controller.succeed("test -f ~alice/repo/changed-grub")
+
+    with subtest("an unapproved GRUB mirror already present at planning is refused"):
+        refused("--machine grub --then stay", "GRUB would write to /dev/vdb")
   '';
 }
