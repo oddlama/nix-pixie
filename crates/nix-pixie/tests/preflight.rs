@@ -7,8 +7,8 @@
     reason = "tests fail by panicking"
 )]
 
-use nix_pixie::metadata::{BootCheck, PrepareKeys};
-use nix_pixie::preflight::{check_boot, check_boot_check, check_staging};
+use nix_pixie::metadata::{BootCheck, Hook, HostKeyMode, Machine, PrepareKeys};
+use nix_pixie::preflight::{check_boot, check_boot_check, check_machine, check_staging};
 use nix_pixie::system::{Boot, Mount, Ssh};
 use nix_pixie_proto::inventory::Firmware;
 
@@ -126,9 +126,57 @@ fn ssh(after_key_preparation: bool) -> Ssh {
     Ssh {
         enable: true,
         ports: vec![22],
-        host_key_path: None,
+        host_key_path: Some("/etc/ssh/ssh_host_ed25519_key".into()),
         after_key_preparation,
     }
+}
+
+#[test]
+fn validate_the_effective_boot_check_and_hook_order_before_any_hook_runs() {
+    let mut machine: Machine = serde_json::from_value(serde_json::json!({
+        "configuration": "web1", "match": {"mac": [], "dmiSerial": []},
+        "hostKey": {"mode": "none"}, "disks": {}, "facter": {}, "hooks": {}
+    }))
+    .unwrap();
+    let check = |m: &Machine, how| check_machine("web1", m, how);
+    check(&machine, BootCheck::Ssh).unwrap();
+    assert!(check(&machine, BootCheck::Hooks).is_err());
+    machine.hooks.insert(
+        "watch".into(),
+        Hook {
+            command: "watch".into(),
+            args: vec![],
+            after: vec!["boot".into()],
+            before: vec![],
+        },
+    );
+    check(&machine, BootCheck::Hooks).unwrap();
+    machine.host_key.mode = HostKeyMode::Push;
+    assert!(check(&machine, BootCheck::Hooks).is_err());
+    machine.host_key.mode = HostKeyMode::None;
+    machine.disks.file = Some("devices/{id}/disks.json".into());
+    assert!(check(&machine, BootCheck::Hooks).is_err());
+    machine.disks.file = None;
+    machine.secrets.recipients = vec!["invalid".into()];
+    assert!(check(&machine, BootCheck::Hooks).is_err());
+}
+
+#[test]
+fn an_ssh_check_needs_a_key_it_can_scan() {
+    let server = Ssh {
+        host_key_path: None,
+        ..ssh(false)
+    };
+    let check =
+        |how| check_boot_check(&Boot::default(), &server, how, PrepareKeys::Install, "web1");
+    assert!(
+        check(BootCheck::Ssh)
+            .unwrap_err()
+            .to_string()
+            .contains("ed25519")
+    );
+    check(BootCheck::Hooks).unwrap();
+    check(BootCheck::Nothing).unwrap();
 }
 
 #[test]

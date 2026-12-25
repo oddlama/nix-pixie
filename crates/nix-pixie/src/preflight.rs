@@ -4,9 +4,39 @@
 use anyhow::{Result, bail};
 use nix_pixie_proto::inventory::Firmware;
 
-use crate::metadata::{BootCheck, PrepareKeys};
+use crate::hooks::{self, Step};
+use crate::metadata::{BootCheck, HostKeyMode, ID, Machine, PrepareKeys};
 use crate::persist::{self, Placement};
 use crate::system::{Boot, Mount, Ssh};
+
+/// Checks that depend only on the chosen machine, not on how it was picked
+/// or whether its NixOS configuration can already be evaluated.
+pub fn check_machine(name: &str, machine: &Machine, boot_check: BootCheck) -> Result<()> {
+    let schedule = hooks::schedule(&machine.hooks)?;
+    if machine.host_key.mode == HostKeyMode::Push
+        && !schedule.all().any(|(step, _)| step < Step::HostKey)
+    {
+        bail!(
+            "{name} has hostKey.mode = \"push\" but no hook before `host-key` to provide \
+             $PIXIE_OUT/host-key"
+        );
+    }
+    if boot_check == BootCheck::Hooks && schedule.after(Step::Boot).is_empty() {
+        bail!(
+            "{name} checks its first boot with hooks (bootCheck = \"hooks\"), but no hook runs \
+             after `boot`"
+        );
+    }
+    if let Some(file) = &machine.disks.file
+        && file.contains(ID)
+    {
+        bail!(
+            "disks.file ({file}) can't depend on the id: the configuration reads one file. \
+             For many devices, choose their disks with disks.rules"
+        );
+    }
+    crate::encrypt::check_recipients(&machine.secrets.recipients)
+}
 
 /// Whether checking the installed system by its SSH host key can be fooled:
 /// a first boot that reboots to enroll the Secure Boot keys (lanzaboote's
@@ -20,11 +50,18 @@ pub fn check_boot_check(
     prepare: PrepareKeys,
     configuration: &str,
 ) -> Result<()> {
+    if !ssh.enable || boot_check != BootCheck::Ssh {
+        return Ok(());
+    }
+    if ssh.host_key_path.is_none() {
+        bail!(
+            "nixosConfigurations.{configuration}: the SSH boot check needs an ed25519 key in \
+             services.openssh.hostKeys. Add one, or use bootCheck = \"hooks\" or \"none\""
+        );
+    }
     if boot.enroll_keys
         && !boot.stages_keys(prepare)
         && boot.enroll_reboots
-        && ssh.enable
-        && boot_check == BootCheck::Ssh
         && !ssh.after_key_preparation
     {
         bail!(

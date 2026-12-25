@@ -318,26 +318,34 @@ impl StepList<'_> {
     }
 }
 
-/// Checks what can be checked about `machine` before pairing, and resolves
-/// and builds its hooks.
+/// Validate a machine as soon as its name is known, whether chosen on the
+/// command line or matched from the inventory. No hook runs before this.
 async fn check_machine(
     args: &InstallArgs,
     name: &str,
     machine: &Machine,
     requested: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, PathBuf>> {
-    check_push(name, machine)?;
-    crate::encrypt::check_recipients(&machine.secrets.recipients)?;
-    if args.boot_check.unwrap_or(machine.boot_check) == BootCheck::Hooks
-        && hooks::schedule(&machine.hooks)?
-            .after(Step::Boot)
-            .is_empty()
-    {
-        bail!(
-            "{name} checks its first boot with hooks (bootCheck = \"hooks\"), but no hook runs \
-             after `boot`"
-        );
+    preflight::check_machine(name, machine, args.boot_check.unwrap_or(machine.boot_check))?;
+    if machine.disks.file.is_some() {
+        repo_root(&args.flake)?;
     }
+    // With --machine, catch configuration errors before using the code.
+    // Otherwise evaluation already follows approval, once any report landed.
+    if args.machine.is_some() {
+        precheck_configuration(args, machine, requested).await?;
+    }
+    if !machine.hooks.is_empty() {
+        ui::progress("building the hooks");
+    }
+    hooks::resolve(&args.flake, &machine.hooks).await
+}
+
+async fn precheck_configuration(
+    args: &InstallArgs,
+    machine: &Machine,
+    requested: &BTreeMap<String, String>,
+) -> Result<()> {
     if let Some(report) = missing_facter_report(&args.flake, machine, args.id.as_deref()) {
         // A configuration that reads its facter report can't evaluate
         // before the first one arrives (after approval); check it then.
@@ -359,20 +367,7 @@ async fn check_machine(
         let has_hooks = !machine.hooks.is_empty();
         secrets::check_available(&secrets::needs(&disko.encryption)?, has_hooks)?;
     }
-    if let Some(file) = &machine.disks.file {
-        if file.contains(metadata::ID) {
-            bail!(
-                "disks.file ({file}) can't depend on the id: the configuration reads one file. \
-                 For many devices, choose their disks with disks.rules"
-            );
-        }
-        repo_root(&args.flake)?;
-    }
-    hooks::schedule(&machine.hooks)?;
-    if !machine.hooks.is_empty() {
-        ui::progress("building the hooks");
-    }
-    hooks::resolve(&args.flake, &machine.hooks).await
+    Ok(())
 }
 
 /// Runs the hooks after `step`, which can run programs on the target.
@@ -765,17 +760,6 @@ fn missing_facter_report(flake: &str, machine: &Machine, id: Option<&str>) -> Op
     (!root.join(&report).exists()).then_some(report)
 }
 
-/// Push mode needs a hook to provide the key.
-fn check_push(name: &str, machine: &Machine) -> Result<()> {
-    if machine.host_key.mode == HostKeyMode::Push && machine.hooks.is_empty() {
-        bail!(
-            "{name} has hostKey.mode = \"push\" but no hooks; a hook that runs before \
-             `host-key` provides the key in $PIXIE_OUT/host-key"
-        );
-    }
-    Ok(())
-}
-
 /// Everything after pairing: first deciding and building, which touches
 /// nothing on the target's disks, then applying.
 async fn session(
@@ -843,13 +827,16 @@ async fn prepare(
     let name = name.context("approved without a machine")?;
     let machine = machine(metadata, &args.flake, &name)?;
     ui::steps(step_list(args, Known::machine(machine)));
-    check_push(&name, machine)?;
+    let programs = match programs {
+        Some(checked) => checked,
+        None => check_machine(args, &name, machine, &requested).await?,
+    };
     let target = serde_json::json!({
         "id": link.target().to_string(),
         "label": label,
         "inventory": inventory,
     });
-    let mut hooks = start_hooks(args, &name, machine, target, programs).await?;
+    let mut hooks = start_hooks(args, &name, machine, target, programs)?;
     step.done(name.clone());
     hooks_after(&mut hooks, Step::Approve, link, None).await?;
     facter_step(link, &args.flake, machine, &mut hooks).await?;
@@ -1054,7 +1041,11 @@ async fn evaluate(
     preflight::check_boot_check(
         &facts.boot,
         &facts.ssh,
-        args.boot_check.unwrap_or(machine.boot_check),
+        if args.then == Then::Stay {
+            BootCheck::Nothing
+        } else {
+            args.boot_check.unwrap_or(machine.boot_check)
+        },
         prepare,
         &machine.configuration,
     )?;
@@ -1089,19 +1080,14 @@ async fn evaluate(
     })
 }
 
-/// The hooks of the approved machine, ready to run. `programs`: resolved
-/// before pairing, if the machine was known then.
-async fn start_hooks(
+/// The hooks of the approved, checked machine, ready to run.
+fn start_hooks(
     args: &InstallArgs,
     name: &str,
     machine: &Machine,
     target: serde_json::Value,
-    programs: Option<BTreeMap<String, PathBuf>>,
+    programs: BTreeMap<String, PathBuf>,
 ) -> Result<hooks::Runner> {
-    let programs = match programs {
-        Some(programs) => programs,
-        None => hooks::resolve(&args.flake, &machine.hooks).await?,
-    };
     let mut runner = hooks::Runner::new(
         machine.hooks.clone(),
         programs,
@@ -1275,6 +1261,7 @@ async fn leave(
     add_boot_entry(link, &boot_entry, &name, args.then, report).await?;
     let shutdown = match args.then {
         Then::Stay => {
+            exit::reached(exit::Phase::Installed);
             ui::show(vec![format!(
                 "Installed; {root} stays mounted on the target."
             )]);
