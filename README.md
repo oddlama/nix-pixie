@@ -242,7 +242,10 @@ between are:
   skipping what already arrived. A `target exec` whose output was lost fails
   explicitly, even if the program itself succeeded. Check its side effects
   before rerunning a hook. Stopping the controller ends the session rather
-  than saving it for another controller process.
+  than saving it for another controller process. If the agent logs `failed to
+  rebind transports` followed by `socket closed`, it may no longer be listening.
+  Check that no installation work is still running before restarting the agent
+  and pairing again.
 - **Just looking:** `nix-pixie controller pair --code …` prints the inventory
   without installing. Approval also synchronizes the target's clock. With
   `--flake`, a selected machine's facter policy applies, including writing a

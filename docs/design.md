@@ -217,6 +217,16 @@ flake evaluation, hooks and secret decryption running as root.
     which is slower but not the cause. The same EINVAL in network
     namespaces (the address deleted and re-added 70 ms later, as
     NetworkManager does) left the push going.
+  - **A failed UDP rebind is different from a lost path.** In one
+    `checks.vm-inventory` run, shortly after a DHCP lease arrived and just
+    as facter started, both of the agent's IP transports failed to rebind
+    (`AddrInUse`). `netwatch` logged `socket closed`, and the session timed
+    out. Rerunning the VM passed. The trigger isn't established. In netwatch
+    0.19.3, `SocketState::rebind` closes the old socket before binding and
+    leaves it closed on error. `UdpSocket::rebind` propagates that error
+    before waking the waiters and doesn't set the broken flag that triggers
+    `maybe_rebind`. Reconnecting to the same port can't help while the agent
+    has no socket. A fix needs to restore the listener, not extend the timeout.
   - **Router advertisements keep the profile up.** One RA completes the
     profile's IPv6 setup (`ipv4.may-fail` is on by default), and the device
     stays activated without DHCP. So the installer (`nixosModules.installer`)
@@ -801,6 +811,10 @@ evaluates each disk's `device` (unset ones as `null`) and classifies it:
   then disk selection rules, then a last open role with exactly one free disk.
   A missing pin is not an unassigned role: only an explicit `--disk` can
   replace it. Ambiguous choices ask on a terminal; under `--yes` they fail.
+  When publishing pins, compare every existing entry in the checkout to the
+  evaluated devices: an untracked file is invisible to a Git flake. Create
+  the first file without replacing a concurrent writer; lock an existing
+  file and check that it's still the same inode before updating it.
 - Never chosen: disks that are mounted or swapped (the installer's own boot
   medium among them), read-only, empty card readers, or disks without a
   Linux disk sequence number. Exception for mounts: an exact match for the
