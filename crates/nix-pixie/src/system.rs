@@ -312,8 +312,8 @@ pub const SECURE_BOOT_KEYS: &str = include_str!("secure-boot-keys.nix");
 /// The program of [`SECURE_BOOT_KEYS`]' output.
 pub const SECURE_BOOT_KEYS_PROGRAM: &str = "bin/nix-pixie-secure-boot-keys";
 
-/// The derivations to build, by one evaluation of
-/// `nixosConfigurations.<name>` (which has its packages, unlike `config`).
+/// Evaluate the facts and derivations together. A checkout (including files
+/// written by hooks) can change between any two invocations of `nix eval`.
 fn derivations(secure_boot_keys: bool) -> String {
     let keys = if secure_boot_keys {
         format!("((\n{SECURE_BOOT_KEYS}\n) system).drvPath")
@@ -321,10 +321,39 @@ fn derivations(secure_boot_keys: bool) -> String {
         "null".to_string()
     };
     format!(
-        "system: {{\n  diskoScript = system.config.system.build.diskoScript.drvPath;\n  \
+        "system: {{\n  facts = ({FACTS}) system.config;\n  \
+         diskoScript = system.config.system.build.diskoScript.drvPath;\n  \
          toplevel = system.config.system.build.toplevel.drvPath;\n  \
          secureBootKeys = {keys};\n}}"
     )
+}
+
+impl Facts {
+    /// Refuse a build that no longer describes the installation we planned.
+    /// Check the full disk map, not just the devices we know about: an extra
+    /// disko disk would be erased without ever appearing in the prompt.
+    pub fn check_plan(&self, planned: &Self, name: &str) -> Result<()> {
+        if self == planned {
+            return Ok(());
+        }
+        let changed = if self.disko != planned.disko {
+            "disks or disko settings"
+        } else if self.system != planned.system {
+            "platform"
+        } else if self.boot != planned.boot {
+            "boot loader"
+        } else if self.ssh != planned.ssh {
+            "SSH server"
+        } else if self.mounts != planned.mounts {
+            "mounts"
+        } else {
+            "configuration details"
+        };
+        bail!(
+            "nixosConfigurations.{name}: {changed} changed since planning the install; \
+             refusing to format. Restore the planned settings or pair again to start over"
+        )
+    }
 }
 
 impl Boot {
@@ -383,14 +412,14 @@ impl Configuration {
             .with_context(|| format!("unexpected facts about nixosConfigurations.{}", self.name))
     }
 
-    /// Builds the disko script and the system, with `secure_boot_keys` also
-    /// the script that stages the Secure Boot keys: one evaluation for
-    /// their derivations, then one build, with Nix's progress on the running
-    /// step.
-    pub async fn build(&self, secure_boot_keys: bool) -> Result<Built> {
+    /// Only build the immutable derivations from the evaluation whose facts
+    /// matched the plan, on the very first attempt as well as on retries.
+    pub async fn build(&self, planned: &Facts, prepare: PrepareKeys) -> Result<Built> {
+        /// The plan and the programs implementing it, from one flake snapshot.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Derivations {
+            facts: Facts,
             disko_script: String,
             toplevel: String,
             secure_boot_keys: Option<String>,
@@ -400,7 +429,7 @@ impl Configuration {
         let system = format!("{}#nixosConfigurations.\"{}\"", self.flake, self.name);
         let evaluated = nix::command()
             .args(["eval", "--json", &system, "--apply"])
-            .arg(derivations(secure_boot_keys))
+            .arg(derivations(planned.boot.stages_keys(prepare)))
             .output()
             .await
             .context("running `nix eval` (is Nix installed?)")?;
@@ -417,6 +446,7 @@ impl Configuration {
                 self.name
             )
         })?;
+        drvs.facts.check_plan(planned, &self.name)?;
         let mut command = nix::command();
         command.args(["build", "--no-link", "--json"]).args(
             [&drvs.disko_script, &drvs.toplevel]

@@ -897,11 +897,10 @@ async fn prepare(
         step.done(format!("{} key file(s)", key_files.len()));
     }
 
-    let secure_boot_keys = facts.boot.stages_keys(machine.secure_boot.prepare_keys);
     let built = build(
         &configuration,
         &planned_facts(&facts, &choices),
-        secure_boot_keys,
+        machine.secure_boot.prepare_keys,
     )
     .await?;
     hooks.context.system = Some(built.toplevel.clone());
@@ -976,18 +975,13 @@ async fn facter_step(
 async fn build(
     configuration: &Configuration,
     planned: &Facts,
-    secure_boot_keys: bool,
+    prepare: metadata::PrepareKeys,
 ) -> Result<Built> {
-    let mut again = false;
     ui::retrying(
         &format!("Build nixosConfigurations.{}", configuration.name()),
         async || {
-            if again {
-                check_unchanged(configuration, planned).await?;
-            }
-            again = true;
             let step = ui::start("build");
-            let built = configuration.build(secure_boot_keys).await?;
+            let built = configuration.build(planned, prepare).await?;
             step.done("");
             Ok(built)
         },
@@ -1000,27 +994,28 @@ async fn build(
 pub fn planned_facts(facts: &Facts, choices: &[Choice]) -> Facts {
     let mut planned = facts.clone();
     if let Some(disko) = &mut planned.disko {
+        let mut replacements = BTreeMap::new();
         for choice in choices {
-            if let (Some(pin), Some(disk)) = (&choice.pin, disko.disks.get_mut(&choice.name)) {
-                disk.device = Some(pin.clone());
+            if let (Some(pin), Some(disk)) = (&choice.pin, disko.disks.get_mut(&choice.name))
+                && let Some(old) = disk.device.replace(pin.clone())
+            {
+                replacements.insert(old, pin);
             }
+        }
+        // A whole-disk filesystem may name the device directly. Apply all
+        // replacements at once, including a swap of two existing pins.
+        for mount in &mut planned.mounts {
+            if let Some(pin) = mount.source.as_ref().and_then(|s| replacements.get(s)) {
+                mount.source = Some((*pin).clone());
+            }
+        }
+        // The module only emits its udev rules while a by-pixie device
+        // exists. In pinned mode all placeholders disappear together.
+        if !choices.is_empty() && choices.iter().all(|choice| choice.pin.is_some()) {
+            disko.by_pixie_links = false;
         }
     }
     planned
-}
-
-/// Before building again: the configuration may have changed since the
-/// failed build (that's the point), but not in what the install was
-/// planned for.
-async fn check_unchanged(configuration: &Configuration, planned: &Facts) -> Result<()> {
-    if configuration.facts().await? != *planned {
-        bail!(
-            "nixosConfigurations.{} changed in what the install was planned for (its disks, \
-             mounts, boot loader, platform or SSH server); pair again to start over",
-            configuration.name()
-        );
-    }
-    Ok(())
 }
 
 /// What evaluating the approved machine's configuration settled.

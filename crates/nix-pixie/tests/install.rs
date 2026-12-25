@@ -51,7 +51,7 @@ fn tail_is_bounded() {
 }
 
 #[test]
-fn a_rebuild_compares_against_the_disks_as_pinned() {
+fn every_build_must_match_the_planned_disks_after_pinning() {
     use nix_pixie::install::planned_facts;
     use nix_pixie::plan::Choice;
     use nix_pixie::system::{Boot, Disko, DiskoDisk, Encryption, Facts, Ssh};
@@ -69,7 +69,7 @@ fn a_rebuild_compares_against_the_disks_as_pinned() {
             ]
             .into(),
             zpools: vec![],
-            by_pixie_links: false,
+            by_pixie_links: true,
             encryption: Encryption::default(),
         }),
         boot: Boot::default(),
@@ -79,15 +79,20 @@ fn a_rebuild_compares_against_the_disks_as_pinned() {
             host_key_path: None,
             after_key_preparation: false,
         },
-        mounts: vec![],
+        mounts: vec![nix_pixie::system::Mount {
+            mount_point: "/".into(),
+            source: Some("/dev/disk/by-pixie/main".into()),
+            options: vec![],
+            fs_type: "ext4".into(),
+        }],
     };
-    let choices = [Choice {
-        name: "main".into(),
-        role: "main".into(),
-        disk: "nvme0n1".into(),
-        pin: Some("/dev/disk/by-id/nvme-main".into()),
+    let choices = ["main", "data"].map(|role| Choice {
+        name: role.into(),
+        role: role.into(),
+        disk: format!("nvme-{role}"),
+        pin: Some(format!("/dev/disk/by-id/nvme-{role}")),
         link: false,
-    }];
+    });
     let planned = planned_facts(&facts, &choices);
     let disks = &planned.disko.as_ref().unwrap().disks;
     // Recorded before the first build: what a rebuild evaluates to.
@@ -100,4 +105,33 @@ fn a_rebuild_compares_against_the_disks_as_pinned() {
         Some("/dev/disk/by-id/nvme-data")
     );
     assert_eq!(planned.ssh, facts.ssh);
+    assert!(!planned.disko.as_ref().unwrap().by_pixie_links);
+    assert_eq!(planned.mounts[0].source, choices[0].pin);
+    planned.check_plan(&planned, "web1").unwrap();
+    assert!(facts.check_plan(&planned, "web1").is_err());
+
+    let mut actual = planned.clone();
+    actual
+        .disko
+        .as_mut()
+        .unwrap()
+        .disks
+        .insert("extra".into(), disk("/dev/sdc"));
+    let error = actual.check_plan(&planned, "web1").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("disks or disko settings changed")
+    );
+    let mut actual = planned.clone();
+    actual
+        .disko
+        .as_mut()
+        .unwrap()
+        .disks
+        .insert("main".into(), disk("/dev/sdc"));
+    assert!(actual.check_plan(&planned, "web1").is_err());
+    let mut actual = planned.clone();
+    actual.mounts.clear();
+    assert!(actual.check_plan(&planned, "web1").is_err());
 }
