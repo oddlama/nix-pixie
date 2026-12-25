@@ -17,6 +17,8 @@ pub fn offline() {
 /// wherever the operator's Nix sends them.
 pub fn command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("nix");
+    // A cancelled check must not leave `nix eval` running in the background.
+    command.kill_on_drop(true);
     command.args(["--extra-experimental-features", "nix-command flakes"]);
     if OFFLINE.load(Ordering::Relaxed) {
         command.arg("--offline");

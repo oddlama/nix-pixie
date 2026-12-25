@@ -55,21 +55,56 @@ pub mod system;
 pub mod target;
 pub mod ui;
 
-use tokio::signal::unix::{SignalKind, signal};
+use anyhow::{Context, Result, bail};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+
+/// One subscription from the first check through pairing. A signal between
+/// operations must not be lost when the next operation starts waiting.
+pub(crate) struct Shutdown {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Shutdown {
+    pub(crate) fn listen() -> Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("listening for Ctrl-C")?,
+            terminate: signal(SignalKind::terminate()).context("listening for SIGTERM")?,
+        })
+    }
+
+    pub(crate) async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+        exit::interrupted();
+    }
+
+    /// Run a check that can simply be dropped on interruption.
+    pub(crate) fn run<T>(
+        &mut self,
+        work: impl Future<Output = Result<T>>,
+    ) -> impl Future<Output = Result<T>> {
+        // Keep the large discovery future off the caller's stack.
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = self.wait() => bail!("interrupted"),
+                result = work => result,
+            }
+        })
+    }
+}
 
 /// Resolves on Ctrl-C or SIGTERM (systemd stop).
 pub async fn shutdown_signal() {
-    match signal(SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-        }
+    match Shutdown::listen() {
+        Ok(mut shutdown) => shutdown.wait().await,
         Err(e) => {
-            tracing::warn!("can't handle SIGTERM, only Ctrl-C: {e}");
+            tracing::warn!("can't install signal handlers, trying only Ctrl-C: {e:#}");
             let _ = tokio::signal::ctrl_c().await;
+            exit::interrupted();
         }
     }
-    exit::interrupted();
 }

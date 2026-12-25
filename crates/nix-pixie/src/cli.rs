@@ -416,7 +416,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(path) => path,
                 None => identity::default_path()?,
             };
-            run_controller(identity, *command).await
+            run_controller(identity, *command).await?;
+            // `serve` shuts its connections down cleanly on a signal. It
+            // was still interrupted, unlike a run reaching --max-targets.
+            if crate::exit::was_interrupted() {
+                bail!("interrupted");
+            }
+            Ok(())
         }
         Command::Agent {
             state_dir,

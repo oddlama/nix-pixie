@@ -110,6 +110,7 @@ pub enum Then {
 /// Pairs with the target showing the code, and installs the machine onto it.
 pub async fn install(args: InstallArgs) -> Result<()> {
     exit::reached(exit::Phase::Checking);
+    let mut shutdown = crate::Shutdown::listen()?;
     if let Some(id) = &args.id {
         metadata::check_id(id)?;
     }
@@ -126,13 +127,15 @@ pub async fn install(args: InstallArgs) -> Result<()> {
     let flake = metadata::local_flake_dir(&args.flake)
         .map_or_else(|| args.flake.clone(), |dir| dir.display().to_string());
     let step = ui::start_with("check", flake);
-    let metadata = metadata::load(&args.flake).await?;
+    let metadata = shutdown.run(metadata::load(&args.flake)).await?;
     // These links belong to the whole install, including post-boot hooks.
     let roots = BuildRoots::new()?;
     let programs = if let Some(name) = &args.machine {
         let machine = machine(&metadata, &args.flake, name)?;
         ui::steps(step_list(&args, Known::machine(machine)));
-        let programs = check_machine(&args, name, machine, &requested, &roots).await?;
+        let programs = shutdown
+            .run(check_machine(&args, name, machine, &requested, &roots))
+            .await?;
         step.done(format!("machine {name}"));
         Some(programs)
     } else {
@@ -140,14 +143,15 @@ pub async fn install(args: InstallArgs) -> Result<()> {
         None
     };
 
-    let code = controller::pair_code(
-        args.code.as_deref(),
-        args.controller_code_file.as_deref(),
-        args.serial.is_some(),
-        args.method,
-        &args.targets,
-    )
-    .await?;
+    let code = shutdown
+        .run(controller::pair_code(
+            args.code.as_deref(),
+            args.controller_code_file.as_deref(),
+            args.serial.is_some(),
+            args.method,
+            &args.targets,
+        ))
+        .await?;
     let search = controller::Search {
         identity: &args.identity,
         method: args.method,
@@ -156,8 +160,10 @@ pub async fn install(args: InstallArgs) -> Result<()> {
     };
     exit::reached(exit::Phase::Pairing);
     let step = ui::start_with("pair", search.looking(code));
-    let (endpoint, mut discovery) = search.start(code).await?;
+    let (endpoint, mut discovery) = shutdown.run(search.start(code)).await?;
     let result = tokio::select! {
+        biased;
+        () = shutdown.wait() => Err(anyhow!("interrupted")),
         r = async {
             let (conn, stream, peer) = controller::pair_with_target(
                 &endpoint,
@@ -175,7 +181,6 @@ pub async fn install(args: InstallArgs) -> Result<()> {
             link.close().await;
             result
         } => r,
-        () = crate::shutdown_signal() => Err(anyhow!("interrupted")),
     };
     discovery.shutdown();
     endpoint.close().await;

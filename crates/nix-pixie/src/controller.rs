@@ -77,6 +77,7 @@ pub struct PairArgs {
 /// asks the operator to approve it, and prints one JSON object describing it.
 pub async fn pair(args: PairArgs) -> Result<()> {
     exit::reached(exit::Phase::Checking);
+    let mut shutdown = crate::Shutdown::listen()?;
     // A typo in a given code fails at once.
     if let Some(code) = &args.code {
         target_code(code)?;
@@ -85,9 +86,9 @@ pub async fn pair(args: PairArgs) -> Result<()> {
         controller_code_file(path)?;
     }
     // Check everything we can first: a mistake shouldn't cost a pairing code.
-    push::check_local_paths(&args.push).await?;
+    shutdown.run(push::check_local_paths(&args.push)).await?;
     let flake = match &args.flake {
-        Some(flake) => Some((flake.as_str(), metadata::load(flake).await?)),
+        Some(flake) => Some((flake.as_str(), shutdown.run(metadata::load(flake)).await?)),
         None => None,
     };
     match (&args.machine, &flake) {
@@ -103,14 +104,15 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     }
 
     ui::steps(pair_steps(false, !args.push.is_empty()));
-    let code = pair_code(
-        args.code.as_deref(),
-        args.controller_code_file.as_deref(),
-        args.serial.is_some(),
-        args.method,
-        &args.targets,
-    )
-    .await?;
+    let code = shutdown
+        .run(pair_code(
+            args.code.as_deref(),
+            args.controller_code_file.as_deref(),
+            args.serial.is_some(),
+            args.method,
+            &args.targets,
+        ))
+        .await?;
     let search = Search {
         identity: &args.identity,
         method: args.method,
@@ -119,8 +121,10 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     };
     exit::reached(exit::Phase::Pairing);
     let step = ui::start_with("pair", search.looking(code));
-    let (endpoint, mut discovery) = search.start(code).await?;
+    let (endpoint, mut discovery) = shutdown.run(search.start(code)).await?;
     let result = tokio::select! {
+        biased;
+        () = shutdown.wait() => Err(anyhow!("interrupted")),
         r = async {
             let (conn, stream, peer) = pair_with_target(
                 &endpoint,
@@ -137,7 +141,6 @@ pub async fn pair(args: PairArgs) -> Result<()> {
             link.close().await;
             result
         } => r,
-        () = crate::shutdown_signal() => Err(anyhow!("interrupted")),
     };
     discovery.shutdown();
     endpoint.close().await;

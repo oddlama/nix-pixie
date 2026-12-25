@@ -10,12 +10,13 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
+use rustix::process::{Pid, Signal, kill_process};
 use rustix::termios;
 use serde_json::Value;
 
@@ -32,7 +33,10 @@ impl Run {
     }
 
     fn controller(&self, command: &str) -> Command {
-        let mut cmd = Command::new(PIXIE);
+        self.configure(Command::new(PIXIE), command)
+    }
+
+    fn configure(&self, mut cmd: Command, command: &str) -> Command {
         cmd.current_dir(&self.0)
             .env("TOKIO_WORKER_THREADS", "2")
             .args([
@@ -45,6 +49,27 @@ impl Run {
             ])
             .stderr(Stdio::piped());
         cmd
+    }
+
+    fn wait_for_file(&self, child: &mut Child, name: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = fs::read_to_string(self.0.join(name))
+                && !text.is_empty()
+            {
+                return text;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "controller exited before {name}"
+            );
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("controller did not reach {name}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn check(&self, mut child: Child, code: i32, phase: &str) -> String {
@@ -83,12 +108,15 @@ if not hasattr(os, 'unlockpt'):
     sys.exit(77)
 os.unlockpt(0)
 print(os.ptsname(0))";
-    let master = File::options()
+    let Ok(master) = File::options()
         .read(true)
         .write(true)
         .custom_flags((OFlags::NOCTTY | OFlags::NONBLOCK).bits().cast_signed())
         .open("/dev/ptmx")
-        .unwrap();
+    else {
+        eprintln!("skipping PTY test: no /dev/ptmx");
+        return None;
+    };
     let setup = Command::new("python3")
         .args(["-c", setup])
         .stdin(master.try_clone().unwrap())
@@ -174,4 +202,100 @@ fn busy_serial_agent_is_retried_but_a_refusal_ends_pairing() {
         "{log}"
     );
     assert!(!log.contains("handed the code"), "{log}");
+}
+
+fn signal(child: &Child, signal: Signal) {
+    kill_process(Pid::from_raw(child.id().cast_signed()).unwrap(), signal).unwrap();
+}
+
+#[test]
+fn interrupting_initial_eval_stops_nix_and_reports_checking() {
+    for (command, interrupt) in [("pair", Signal::INT), ("install", Signal::TERM)] {
+        let run = Run::new();
+        let nix = run.0.join("nix");
+        fs::write(&nix, "#!/bin/sh\necho $$ > evaluating\nexec sleep 15\n").unwrap();
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = run
+            .controller(command)
+            .env(
+                "PATH",
+                format!("{}:{}", run.0.display(), std::env::var("PATH").unwrap()),
+            )
+            .args(["--flake", "."])
+            .spawn()
+            .unwrap();
+        let pid: u32 = run
+            .wait_for_file(&mut child, "evaluating")
+            .trim()
+            .parse()
+            .unwrap();
+        signal(&child, interrupt);
+        run.check(child, 130, "checking");
+        // A killed child can briefly remain as a zombie until reaped.
+        assert!(
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .unwrap_or_default()
+                .is_empty(),
+            "nix still running"
+        );
+    }
+}
+
+#[test]
+fn stopping_serve_is_an_interrupt_not_a_success() {
+    let run = Run::new();
+    let mut child = run
+        .controller("serve")
+        .args(["--target", "127.0.0.1", "--code-file", "code"])
+        .spawn()
+        .unwrap();
+    run.wait_for_file(&mut child, "code");
+    signal(&child, Signal::TERM);
+    run.check(child, 130, "other");
+}
+
+#[test]
+fn interrupting_the_editor_restores_the_terminal_without_another_key() {
+    for interrupt in [None, Some(Signal::INT), Some(Signal::TERM)] {
+        let Some((mut master, port)) = pty() else {
+            return;
+        };
+        let run = Run::new();
+        let slave = File::options().read(true).write(true).open(port).unwrap();
+        let before = termios::tcgetattr(&slave).unwrap();
+        // Give the editor its own controlling terminal, never the tester's.
+        let mut session = Command::new("python3");
+        session.args([
+            "-c",
+            "import os,sys,fcntl,termios
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+os.execv(sys.argv[1], sys.argv[1:])",
+            PIXIE,
+        ]);
+        let child = run
+            .configure(session, "pair")
+            .args(["--target", "127.0.0.1"])
+            .env("TERM", "xterm")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        read_until(&mut master, "Code shown on the target");
+        assert!(
+            !termios::tcgetattr(&slave)
+                .unwrap()
+                .local_modes
+                .contains(termios::LocalModes::ICANON)
+        );
+        match interrupt {
+            Some(sig) => signal(&child, sig),
+            None => master.write_all(b"\x03").unwrap(),
+        }
+        run.check(child, 130, "checking");
+        let after = termios::tcgetattr(&slave).unwrap();
+        assert_eq!(before.local_modes, after.local_modes);
+        assert_eq!(before.input_modes, after.input_modes);
+        assert_eq!(before.output_modes, after.output_modes);
+    }
 }

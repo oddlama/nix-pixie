@@ -74,9 +74,14 @@ pub fn interrupted() {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
+/// Whether the command was interrupted, even if its cleanup succeeded.
+pub(crate) fn was_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
 /// The exit code for a command that failed, by how far it got.
 pub fn failure() -> u8 {
-    if INTERRUPTED.load(Ordering::Relaxed) {
+    if was_interrupted() {
         return 130;
     }
     match phase() {
