@@ -228,7 +228,9 @@ between are:
 - **For scripts:** the result is printed as one JSON object on stdout,
   everything else goes to stderr. `--yes` approves the target and formats empty
   disks, `--wipe` also erases disks that hold data, and `--then poweroff` or
-  `--then stay` replace the reboot.
+  `--then stay` replace the reboot. For unattended installs, supply the code
+  and secrets up front and redirect stdin from `/dev/null`. `--yes` alone
+  doesn't disable interactive retries when stdin is a terminal.
 - **Output:** when stderr isn't a terminal, or with `TERM=dumb`, nothing is
   redrawn: each step is announced on a line of its own (`▸ Send the system`)
   and Nix prints its own output, which is what you want in a log file or CI.
