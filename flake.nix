@@ -184,6 +184,11 @@
                   package = config.packages.default;
                   agentModule = ./nix/nixos/agent.nix;
                 };
+                vm-rebind = import ./nix/tests/rebind.nix {
+                  inherit pkgs pixieLib;
+                  package = config.packages.default;
+                  agentModule = ./nix/nixos/agent.nix;
+                };
                 vm-inventory = import ./nix/tests/inventory.nix {
                   inherit pkgs pixieLib;
                   package = config.packages.default;
