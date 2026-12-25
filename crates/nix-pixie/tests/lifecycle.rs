@@ -137,22 +137,33 @@ print(os.ptsname(0))";
     None
 }
 
-fn read_until(tty: &mut File, expected: &str) {
+fn read_until(tty: &mut File, expected: &str) -> String {
+    read_through(tty, expected, "")
+}
+
+fn read_through(tty: &mut File, expected: &str, end: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut text = String::new();
-    while !text.contains(expected) {
-        let mut buf = [0; 1024];
+    let mut bytes = Vec::new();
+    loop {
+        let mut buf = [0; 4096];
         match tty.read(&mut buf) {
-            Ok(n) => text.push_str(&String::from_utf8_lossy(buf.get(..n).unwrap())),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
             // EIO until the controller opens the slave.
             Err(e)
                 if e.kind() == ErrorKind::WouldBlock
                     || e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {}
             Err(e) => panic!("reading PTY: {e}"),
         }
+        let text = String::from_utf8_lossy(&bytes);
+        if text
+            .split_once(expected)
+            .is_some_and(|(_, tail)| tail.contains(end))
+        {
+            return text.into_owned();
+        }
         assert!(
             Instant::now() < deadline,
-            "expected {expected:?}; got {text:?}"
+            "expected {expected:?} through {end:?}; got {text:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -302,6 +313,231 @@ fn interrupting_the_editor_restores_the_terminal_without_another_key() {
         assert_eq!(before.input_modes, after.input_modes);
         assert_eq!(before.output_modes, after.output_modes);
     }
+}
+
+/// The parent wakes this task after it sees the partially edited answer.
+async fn background_output() {
+    use nix_pixie::ui;
+    while !std::path::Path::new("emit").exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    writeln!(ui::log_writer(), "background one\nbackground two").unwrap();
+    ui::note(&["background notice".into()]);
+    ui::print_result("background result");
+    ui::start_announced("background step", "").done("");
+    fs::write("emitted", "yes").unwrap();
+}
+
+async fn run_prompt(case: &str) {
+    use nix_pixie::{secrets, ui};
+    ui::init();
+    nix_pixie::events::open(std::path::Path::new("events")).unwrap();
+    let before = termios::tcgetattr(std::io::stdin()).unwrap();
+    let task = tokio::spawn(background_output());
+    match case {
+        "code" | "hint" => {
+            let nearby = ui::code::Nearby::from([(482_913, "target".into())]);
+            let code =
+                ui::code::ask_target_code(std::sync::Arc::new(std::sync::Mutex::new(nearby)))
+                    .await
+                    .unwrap();
+            assert_eq!(code.to_string(), "482913-acid-acorn-acre");
+        }
+        "secret" | "cancel" => {
+            let need = secrets::Need {
+                path: "/tmp/key".into(),
+                users: vec!["vault".into()],
+                kind: secrets::Kind::Passphrase { min: 1, max: None },
+            };
+            let gather = secrets::gather(vec![need], std::collections::BTreeMap::new());
+            tokio::select! {
+                answer = gather => {
+                    assert_eq!(case, "secret");
+                    assert_eq!(&*answer.unwrap()[0].contents, "Hîdden".as_bytes());
+                }
+                () = async {
+                    while !std::path::Path::new("cancel").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => assert_eq!(case, "cancel"),
+            }
+        }
+        "hook" => {
+            let _terminal = ui::suspend();
+            eprint!("Hook: ");
+            let mut answer = String::new();
+            tokio::io::AsyncBufReadExt::read_line(
+                &mut tokio::io::BufReader::new(tokio::io::stdin()),
+                &mut answer,
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer, "yes\n");
+        }
+        _ => {
+            ui::show(vec!["disk A".into(), "disk B".into(), "disk C".into()]);
+            assert_eq!(ui::ask("Approve? ").await.as_deref(), Some("yes"));
+        }
+    }
+    task.await.unwrap();
+    ui::finish();
+    let after = termios::tcgetattr(std::io::stdin()).unwrap();
+    assert_eq!(before.local_modes, after.local_modes);
+    for code in [
+        termios::SpecialCodeIndex::VMIN,
+        termios::SpecialCodeIndex::VTIME,
+    ] {
+        assert_eq!(before.special_codes[code], after.special_codes[code]);
+    }
+    eprintln!("prompt finished");
+}
+
+#[tokio::test]
+async fn output_during_input_preserves_the_prompt_answer_and_cursor() {
+    const CASE: &str = "PIXIE_TEST_PROMPT";
+    if let Ok(case) = std::env::var(CASE) {
+        return run_prompt(&case).await;
+    }
+    for case in [
+        "code", "hint", "answer", "small", "secret", "cancel", "dumb", "hook",
+    ] {
+        check_prompt(CASE, case);
+    }
+}
+
+fn prompt_child(run: &Run, port: &str, variable: &str, case: &str) -> Child {
+    let slave = File::options().read(true).write(true).open(port).unwrap();
+    termios::tcsetwinsize(
+        &slave,
+        termios::Winsize {
+            ws_row: if case == "small" { 4 } else { 24 },
+            ws_col: 60,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    session(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "output_during_input_preserves_the_prompt_answer_and_cursor",
+            "--nocapture",
+        ])
+        .env(variable, case)
+        .env("NO_COLOR", if case == "hint" { "" } else { "1" })
+        .env("TERM", if case == "dumb" { "dumb" } else { "xterm" })
+        .current_dir(&run.0)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap()
+}
+
+fn check_prompt(variable: &str, case: &str) {
+    let Some((mut master, port)) = pty() else {
+        return;
+    };
+    let run = Run::new();
+    let mut child = prompt_child(&run, &port, variable, case);
+    let (question, keys, visible, rest) = match case {
+        "code" => (
+            "Code shown on the target: ",
+            "482\taci\taco\tacr\x1b[D",
+            "482913-acid-acorn-acr",
+            "\x1b[C\t\r",
+        ),
+        "hint" => (
+            "Code shown on the target: ",
+            "482\taci\taco\tzzz\r\x7f\x7f\x7facr",
+            "482913-acid-acorn-acr\x1b[2me\x1b[0m",
+            "\t\r",
+        ),
+        "secret" | "cancel" => (
+            "Passphrase for vault (/tmp/key): ",
+            "Hîdd",
+            "",
+            "en\rHîdden\r",
+        ),
+        "hook" => ("Hook: ", "ye", "ye", "s\r"),
+        "dumb" => ("Approve? ", "ye", "ye", "s\r"),
+        _ => ("Approve? ", "ys\x1b[D", "ys", "e\r"),
+    };
+    let mut transcript = read_until(&mut master, question);
+    master.write_all(keys.as_bytes()).unwrap();
+    if !visible.is_empty() {
+        transcript += &read_until(&mut master, visible);
+    }
+    let label = match case {
+        "hint" => {
+            assert!(
+                transcript.contains("`zzz` is not a code word"),
+                "{transcript:?}"
+            );
+            format!("\x1b[1m{question}\x1b[0m")
+        }
+        "code" => {
+            let mut size = termios::tcgetwinsize(&master).unwrap();
+            size.ws_col = 34; // Answer no longer fits beside the question.
+            termios::tcsetwinsize(&master, size).unwrap();
+            let label = format!("{question}\x1b[K\r\n");
+            transcript += &read_through(&mut master, &label, visible);
+            label
+        }
+        _ => question.to_string(),
+    };
+    fs::write(run.0.join("emit"), "").unwrap();
+    run.wait_for_file(&mut child, "emitted");
+    if !matches!(case, "dumb" | "hook") {
+        transcript += &check_redraw(&mut master, &label, visible);
+    }
+    if case == "cancel" {
+        fs::write(run.0.join("cancel"), "").unwrap();
+    } else {
+        master.write_all(rest.as_bytes()).unwrap();
+    }
+    transcript += &read_until(&mut master, "prompt finished");
+    assert!(child.wait().unwrap().success(), "{case}: {transcript:?}");
+    assert!(!transcript.contains("Hîdd"), "{case}: {transcript:?}");
+    let events = fs::read_to_string(run.0.join("events")).unwrap();
+    assert!(
+        !events.contains("Hîdd") && !events.contains("482913") && !events.contains("zzz"),
+        "{events}"
+    );
+    if matches!(case, "dumb" | "hook") {
+        assert!(
+            transcript.contains(&format!("{question}yes\r\nbackground one")),
+            "{case}: {transcript:?}"
+        );
+    }
+    if case == "small" {
+        assert!(
+            transcript.contains("disk A\r\ndisk B\r\ndisk C\r\nApprove? "),
+            "{transcript:?}"
+        );
+    }
+}
+
+/// Each individual update must put the cursor back, not just the last one.
+fn check_redraw(master: &mut File, label: &str, visible: &str) -> String {
+    let output = read_through(master, "background step", "\x1b[?2026l");
+    let prompt = format!(
+        "{label}{visible}\x1b[K\x1b[J{}",
+        if visible.is_empty() { "" } else { "\x1b[1D" }
+    );
+    for marker in [
+        "background two",
+        "background notice",
+        "background result",
+        "background step",
+    ] {
+        let (_, after) = output
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("{output:?}"));
+        let frame = after.split("\x1b[?2026l").next().unwrap();
+        assert!(frame.ends_with(&prompt), "{frame:?} expected {prompt:?}");
+    }
+    output
 }
 
 /// The controller side of the PTY, run in a separate session by the test below.
