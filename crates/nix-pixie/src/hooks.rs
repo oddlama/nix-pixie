@@ -242,12 +242,59 @@ pub fn installable(flake: &str, command: &str) -> String {
     }
 }
 
+/// Hooks sharing an installable need only one evaluation, even if they
+/// run with different arguments or at different steps.
+pub fn by_installable(
+    flake: &str,
+    hooks: &BTreeMap<String, Hook>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (name, hook) in hooks {
+        groups
+            .entry(installable(flake, &hook.command))
+            .or_default()
+            .push(name.clone());
+    }
+    groups
+}
+
 /// How a package's program is found, like `nix run` and `lib.getExe` do.
 const PROGRAM: &str = "p: {
   drv = p.drvPath;
   out = p.outPath;
   program = p.meta.mainProgram or (builtins.parseDrvName p.name).name;
 }";
+
+/// The derivation to build and where to find its main program afterwards.
+#[derive(Deserialize)]
+struct Package {
+    drv: String,
+    out: PathBuf,
+    program: String,
+}
+
+async fn evaluate(installable: String, names: Vec<String>) -> Result<(Vec<String>, Package)> {
+    let output = nix::command()
+        .args(["eval", "--json", &installable, "--apply", PROGRAM])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("running `nix eval` for {installable}"))?;
+    if !output.status.success() {
+        bail!(
+            "hook {}: {installable} must be a package with a main program:\n{}",
+            names.join(", hook "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let package = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "hook {}: unexpected evaluation result",
+            names.join(", hook ")
+        )
+    })?;
+    Ok((names, package))
+}
 
 /// Resolves each hook to its program and builds them, so a broken hook
 /// fails before anything happens. Done once: running a hook later costs no
@@ -257,53 +304,45 @@ pub async fn resolve(
     flake: &str,
     hooks: &BTreeMap<String, Hook>,
 ) -> Result<BTreeMap<String, PathBuf>> {
-    #[derive(Deserialize)]
-    struct Package {
-        drv: String,
-        out: String,
-        program: String,
-    }
-    let mut packages = BTreeMap::new();
-    for (name, hook) in hooks {
-        let installable = installable(flake, &hook.command);
-        let output = nix::command()
-            .args(["eval", "--json", &installable, "--apply", PROGRAM])
-            .output()
-            .await
-            .context("running `nix eval` for a hook")?;
-        if !output.status.success() {
-            bail!(
-                "hook {name}: {installable} must be a package with a main program:\n{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+    // `nix eval` takes one installable. Leave attribute lookup (including
+    // system-specific prefixes) to Nix, with at most two evaluators at once.
+    let mut pending = by_installable(flake, hooks);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut builds = BTreeSet::new();
+    let mut programs = BTreeMap::new();
+    loop {
+        while tasks.len() < 2
+            && let Some((installable, names)) = pending.pop_first()
+        {
+            tasks.spawn(evaluate(installable, names));
         }
-        let package: Package = serde_json::from_slice(&output.stdout)
-            .with_context(|| format!("hook {name}: unexpected evaluation result"))?;
-        packages.insert(name.clone(), package);
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        let (names, package) = result.context("joining a hook evaluation")??;
+        builds.insert(format!("{}^out", package.drv));
+        let program = package.out.join("bin").join(package.program);
+        for name in names {
+            programs.insert(name, program.clone());
+        }
     }
-    if packages.is_empty() {
-        return Ok(BTreeMap::new());
+    if builds.is_empty() {
+        return Ok(programs);
     }
     let mut command = nix::command();
-    command
-        .args(["build", "--no-link"])
-        .args(packages.values().map(|p| format!("{}^out", p.drv)));
+    command.args(["build", "--no-link"]).args(builds);
     let built = nixlog::run(command)
         .await
         .context("running `nix build` for the hooks")?;
     if !built.status.success() {
         bail!("building the hooks failed (see above)");
     }
-    packages
-        .into_iter()
-        .map(|(name, package)| {
-            let program = Path::new(&package.out).join("bin").join(&package.program);
-            if !program.is_file() {
-                bail!("hook {name}: {} doesn't exist", program.display());
-            }
-            Ok((name, program))
-        })
-        .collect()
+    for (name, program) in &programs {
+        if !program.is_file() {
+            bail!("hook {name}: {} doesn't exist", program.display());
+        }
+    }
+    Ok(programs)
 }
 
 /// The key of a hook's entry in the list of steps.

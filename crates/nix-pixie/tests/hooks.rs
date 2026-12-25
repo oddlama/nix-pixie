@@ -130,6 +130,22 @@ fn commands_are_flake_outputs_unless_they_name_a_flake() {
     );
 }
 
+#[test]
+fn shared_installables_are_evaluated_once_without_parsing_attribute_paths() {
+    use nix_pixie::hooks::by_installable;
+
+    let mut again = hook(&["copy"], &[]);
+    again.command = "/repo#x".into();
+    again.args.push("--again".into());
+    let mut other = hook(&[], &[]);
+    other.command = r#"github:owner/repo#hooks."a.b""#.into();
+    let hooks = hooks(&[("a", hook(&[], &[])), ("b", again), ("c", other)]);
+    let groups = by_installable("/repo", &hooks);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups["/repo#x"], ["a", "b"]);
+    assert_eq!(groups[r#"github:owner/repo#hooks."a.b""#], ["c"]);
+}
+
 fn runner(dir: &Path, scripts: &[(&str, Step, &str)]) -> Runner {
     let mut hooks = BTreeMap::new();
     let mut programs = BTreeMap::new();
