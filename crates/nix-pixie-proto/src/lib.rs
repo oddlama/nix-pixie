@@ -20,7 +20,9 @@ pub mod rendezvous;
 ///
 /// 2: `SetClock`, `AddBootEntry`, `OpenBulk`, `Exec` with input, compressed
 /// stores, the NICs' addresses in the inventory and in `Addresses`.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: disk and partition identities in the inventory, and byte counts in
+/// `ExecExited` so a resumed command cannot silently return partial output.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// DNS-SD service type that controllers and targets advertise on the LAN.
 pub const DNS_SD_SERVICE: &str = "_nix-pixie._udp.local.";
@@ -35,13 +37,13 @@ pub const DEFAULT_PORT: u16 = 47_011;
 pub const BULK_PORT: u16 = 47_013;
 
 /// iroh ALPN for control messages, starting with pairing.
-pub const ALPN_CTRL: &[u8] = b"nix-pixie/ctrl/2";
+pub const ALPN_CTRL: &[u8] = b"nix-pixie/ctrl/3";
 /// iroh ALPN of a controller coming back to a session after its
 /// connection broke. Its first frame is [`ctrl::ControllerMsg::Resume`].
-pub const ALPN_RESUME: &[u8] = b"nix-pixie/resume/2";
+pub const ALPN_RESUME: &[u8] = b"nix-pixie/resume/3";
 /// iroh ALPN of a target's rendezvous endpoint (see [`rendezvous`]).
 pub const ALPN_RENDEZVOUS: &[u8] = b"nix-pixie/rendezvous/1";
 /// iroh ALPN for the byte stream forwarded to the target's store daemon.
-pub const ALPN_STORE: &[u8] = b"nix-pixie/store/2";
+pub const ALPN_STORE: &[u8] = b"nix-pixie/store/3";
 /// iroh ALPN for log and progress streaming.
-pub const ALPN_LOG: &[u8] = b"nix-pixie/log/2";
+pub const ALPN_LOG: &[u8] = b"nix-pixie/log/3";
