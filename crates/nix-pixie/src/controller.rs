@@ -378,13 +378,12 @@ pub async fn pair_with_target(
     timeout: Duration,
     serial: Option<&Path>,
 ) -> Result<(Connection, Stream, Peer)> {
-    let _handing_over = match (serial, pair) {
-        (Some(port), PairCode::Controller(code)) => {
-            Some(AbortOnDrop(crate::serial::spawn(port.to_path_buf(), code)))
+    let hand_over = async {
+        match (serial, pair) {
+            (Some(port), PairCode::Controller(code)) => crate::serial::hand_over(port, code).await,
+            _ => Ok(()),
         }
-        _ => None,
     };
-    let deadline = tokio::time::Instant::now() + timeout;
     let mut dialer = Dialer::default();
     let which = pair.which();
     let (wanted, side, code) = match pair {
@@ -393,44 +392,42 @@ pub async fn pair_with_target(
         }
         PairCode::Controller(code) => (Pairing::TypedControllerCode, Side::OwnsCode, code),
     };
-    loop {
-        let Ok(peer) = tokio::time::timeout_at(deadline, discovery.next()).await else {
-            if dialer.paired_with_any() {
-                bail!("no {which} accepted the code ({})", discovery.describe());
+    let search = async {
+        loop {
+            let peer = discovery.next().await?;
+            // Nameplates are random and small, so two targets can share one; try
+            // each. Every target waiting for a controller's code is tried too.
+            if peer.pairing != wanted || !dialer.would_dial(&peer) {
+                continue;
             }
-            if let Some(error) = &dialer.last_connect_error {
-                bail!("found a {which}, but could not connect to it: {error}");
+            let peer = discovery.settle(peer.id, SETTLE).await.unwrap_or(peer);
+            match dialer.attempt(endpoint, &peer, side, &code).await {
+                Attempt::Paired(conn, stream) => return Ok((conn, stream, peer)),
+                Attempt::TooManyFailures => bail!(
+                    "{MAX_FAILURES} machines rejected the code (a {which}). Someone may be \
+                     impersonating targets; use a new code"
+                ),
+                Attempt::Skipped | Attempt::Failed => {}
             }
-            let hint = pair
-                .nameplate()
-                .map_or("", |nameplate| discovery.hint(nameplate));
-            bail!("no {which} found ({}). {hint}", discovery.describe());
-        };
-        let peer = peer?;
-        // Nameplates are random and small, so two targets can share one; try
-        // each. Every target waiting for a controller's code is tried too.
-        if peer.pairing != wanted || !dialer.would_dial(&peer) {
-            continue;
         }
-        let peer = discovery.settle(peer.id, SETTLE).await.unwrap_or(peer);
-        match dialer.attempt(endpoint, &peer, side, &code).await {
-            Attempt::Paired(conn, stream) => return Ok((conn, stream, peer)),
-            Attempt::TooManyFailures => bail!(
-                "{MAX_FAILURES} machines rejected the code (a {which}). Someone may be \
-                 impersonating targets; use a new code"
-            ),
-            Attempt::Skipped | Attempt::Failed => {}
-        }
+    };
+    // A positive serial answer only ends the handover, not pairing. In
+    // every other case the two futures end together, releasing the port.
+    tokio::select! {
+        result = search => return result,
+        Err(error) = hand_over => return Err(error),
+        () = tokio::time::sleep(timeout) => {}
     }
-}
-
-/// A task that ends with its owner.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+    if dialer.paired_with_any() {
+        bail!("no {which} accepted the code ({})", discovery.describe());
     }
+    if let Some(error) = &dialer.last_connect_error {
+        bail!("found a {which}, but could not connect to it: {error}");
+    }
+    let hint = pair
+        .nameplate()
+        .map_or("", |nameplate| discovery.hint(nameplate));
+    bail!("no {which} found ({}). {hint}", discovery.describe());
 }
 
 /// Reads the target's hello and inventory, the first two messages after

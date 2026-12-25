@@ -12,16 +12,15 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nix_pixie_proto::code::Code;
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
-use rustix::termios::{self, ControlModes, OptionalActions};
+use rustix::termios::{self, ControlModes, OptionalActions, Termios};
+use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 /// How long to wait for the target's answer before writing again.
@@ -29,78 +28,78 @@ const ANSWER_WAIT: Duration = Duration::from_secs(3);
 /// The pause before looking for a port that isn't there.
 const PORT_WAIT: Duration = Duration::from_millis(500);
 
-/// Hands `code` to the target at `port` until it answers. Abort the task
-/// once the target paired, or pairing failed.
-pub fn spawn(port: PathBuf, code: Code) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let (mut waiting, mut shared) = (false, false);
-        loop {
-            let attempt = {
-                let port = port.clone();
-                tokio::task::spawn_blocking(move || hand_over(&port, code)).await
-            };
-            match attempt {
-                Ok(Ok(answer)) => {
-                    let answer = crate::net::sanitise(&answer, 200);
-                    info!(port = %port.display(), %answer, "handed the code over the serial port");
-                    return;
-                }
-                Ok(Err(e)) if e.is::<Shared>() => {
-                    if !shared {
-                        warn!(port = %port.display(), "{e:#}; waiting for it to be ours alone");
-                        shared = true;
+/// The port is non-blocking. Wait in the pairing future, never in a
+/// blocking worker that would keep writing after pairing ends.
+const IO_WAIT: Duration = Duration::from_millis(25);
+
+/// Hands `code` to the target at `port`. Dropping this future closes the
+/// port, even in the middle of a write or while waiting for an answer.
+pub async fn hand_over(port: &Path, code: Code) -> Result<()> {
+    let (mut waiting, mut shared, mut busy) = (false, false, false);
+    // End whatever was half typed there and ask for the status again.
+    let command = format!("\r\ncode {code}\r\n");
+    loop {
+        match exchange(port, command.as_bytes()).await {
+            Ok(answer) => {
+                let answer = crate::net::sanitise(&answer, 200);
+                match answer.as_str() {
+                    "waiting for the controller with that code"
+                    | "already waiting for the controller with that code" => {
+                        info!(port = %port.display(), %answer, "handed the code over the serial port");
+                        return Ok(());
                     }
-                    tokio::time::sleep(PORT_WAIT).await;
-                }
-                Ok(Err(e)) if !port.exists() => {
-                    if !waiting {
-                        info!(port = %port.display(), "waiting for the serial port to show up");
-                        waiting = true;
+                    text if text.contains("try again")
+                        || text.starts_with("connecting to the agent")
+                        || text.starts_with("reading the agent's answer")
+                        || text == "the agent is shutting down" =>
+                    {
+                        if !busy {
+                            warn!(port = %port.display(), %answer, "target not ready; trying again");
+                            busy = true;
+                        }
                     }
-                    debug!("serial port: {e:#}");
-                    tokio::time::sleep(PORT_WAIT).await;
-                }
-                Ok(Err(e)) => {
-                    debug!(port = %port.display(), "{e:#}");
-                    tokio::time::sleep(PORT_WAIT).await;
-                }
-                Err(e) => {
-                    warn!("handing over the code: {e}");
-                    return;
+                    _ => bail!("{}: target refused the code: {answer}", port.display()),
                 }
             }
+            Err(e) if e.is::<Shared>() && !shared => {
+                warn!(port = %port.display(), "{e:#}; waiting for it to be ours alone");
+                shared = true;
+            }
+            Err(_) if !waiting && !port.exists() => {
+                info!(port = %port.display(), "waiting for the serial port to show up");
+                waiting = true;
+            }
+            Err(e) => debug!(port = %port.display(), "{e:#}"),
         }
-    })
+        sleep(PORT_WAIT).await;
+    }
 }
 
-/// Opens the port and writes the code until an answer comes, which a
-/// port that is closed would drop. Fails when the port does.
-fn hand_over(port: &Path, code: Code) -> Result<String> {
-    let mut file = open(port)?;
+/// Keep the port open across retries: it drops answers while closed.
+async fn exchange(port: &Path, command: &[u8]) -> Result<String> {
+    let mut tty = open(port).await?;
     let mut pending = Vec::new();
     loop {
-        // An empty line first ends whatever was half typed there, and has
-        // the target write its status again.
-        write_all(&mut file, format!("\r\ncode {code}\r\n").as_bytes())?;
-        if let Some(answer) = await_answer(&mut file, &mut pending)? {
-            return Ok(answer);
+        timeout(ANSWER_WAIT, write_all(&mut tty.file, command))
+            .await
+            .context("the serial port takes nothing")??;
+        if let Ok(answer) = timeout(ANSWER_WAIT, await_answer(&mut tty.file, &mut pending)).await {
+            return answer;
         }
         debug!(port = %port.display(), "no answer within {} s; again", ANSWER_WAIT.as_secs());
     }
 }
 
-/// The target's answer to `code`, if it comes within [`ANSWER_WAIT`].
-fn await_answer(file: &mut File, pending: &mut Vec<u8>) -> Result<Option<String>> {
-    let deadline = Instant::now() + ANSWER_WAIT;
+async fn await_answer(file: &mut File, pending: &mut Vec<u8>) -> Result<String> {
     let mut buf = [0; 1024];
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        if !ready(file, PollFlags::IN, left)? {
-            break;
-        }
+    loop {
         let n = match file.read(&mut buf) {
             Ok(0) => bail!("the port closed"),
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                sleep(IO_WAIT).await;
+                continue;
+            }
             Err(e) => return Err(e).context("reading the serial port"),
         };
         pending.extend_from_slice(buf.get(..n).unwrap_or_default());
@@ -108,18 +107,37 @@ fn await_answer(file: &mut File, pending: &mut Vec<u8>) -> Result<Option<String>
             let line: Vec<u8> = pending.drain(..=end).collect();
             let line = String::from_utf8_lossy(&line);
             let line = line.trim();
-            debug!(%line, "target's status terminal");
             if let Some(answer) = answer(line) {
-                return Ok(Some(answer));
+                return Ok(answer);
             }
         }
+        if pending.len() > 64 * 1024 {
+            bail!("unterminated line from the serial port");
+        }
+        // Even a continuously readable port mustn't starve the deadline.
+        tokio::task::yield_now().await;
     }
-    Ok(None)
+}
+
+/// An exclusive port. Closing our descriptor alone doesn't clear TIOCEXCL
+/// while another opener (including a PTY master) still holds the terminal.
+struct Port {
+    file: File,
+    saved: Option<Termios>,
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.saved {
+            let _ = termios::tcsetattr(&self.file, OptionalActions::Now, saved);
+        }
+        let _ = termios::ioctl_tiocnxcl(&self.file);
+    }
 }
 
 /// The port, raw, ignoring the modem's carrier line: a USB gadget's
 /// doesn't report one reliably. Never our controlling terminal.
-fn open(port: &Path) -> Result<File> {
+async fn open(port: &Path) -> Result<Port> {
     let meta = std::fs::metadata(port).with_context(|| format!("{}", port.display()))?;
     // Opening a path that isn't there yet, or a device's symlink udev hasn't
     // made, mustn't create a file instead.
@@ -133,10 +151,17 @@ fn open(port: &Path) -> Result<File> {
     )
     .with_context(|| format!("opening {}", port.display()))?;
     let file = File::from(fd);
+    if termios::tcgetpgrp(&file).is_ok() {
+        bail!("{} is our controlling terminal", port.display());
+    }
     // Nobody opens it after us (but root), then nobody else may have it.
-    termios::ioctl_tiocexcl(file.as_fd())
+    termios::ioctl_tiocexcl(&file)
         .with_context(|| format!("making {} ours alone", port.display()))?;
-    let others = openers(meta.rdev());
+    let mut tty = Port { file, saved: None };
+    let rdev = tty.file.metadata()?.rdev();
+    let others = tokio::task::spawn_blocking(move || openers(rdev))
+        .await
+        .context("checking who has the serial port open")?;
     if !others.is_empty() {
         return Err(Shared {
             port: port.to_path_buf(),
@@ -144,13 +169,14 @@ fn open(port: &Path) -> Result<File> {
         }
         .into());
     }
-    let mut settings = termios::tcgetattr(file.as_fd())
+    let mut settings = termios::tcgetattr(&tty.file)
         .with_context(|| format!("reading the settings of {}", port.display()))?;
+    tty.saved = Some(settings.clone());
     settings.make_raw();
     settings.control_modes |= ControlModes::CLOCAL | ControlModes::CREAD;
-    termios::tcsetattr(file.as_fd(), OptionalActions::Now, &settings)
+    termios::tcsetattr(&tty.file, OptionalActions::Now, &settings)
         .with_context(|| format!("setting up {}", port.display()))?;
-    Ok(file)
+    Ok(tty)
 }
 
 /// Another process has the port open: it would read some of the answer.
@@ -191,30 +217,16 @@ pub fn openers(rdev: u64) -> Vec<String> {
     found
 }
 
-fn write_all(file: &mut File, mut bytes: &[u8]) -> Result<()> {
+async fn write_all(file: &mut File, mut bytes: &[u8]) -> Result<()> {
     while !bytes.is_empty() {
-        if !ready(file, PollFlags::OUT, ANSWER_WAIT)? {
-            bail!("the serial port takes nothing");
-        }
         match file.write(bytes) {
+            Ok(0) => bail!("the port closed"),
             Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sleep(IO_WAIT).await,
             Err(e) => return Err(e).context("writing to the serial port"),
         }
     }
     Ok(())
-}
-
-/// Whether `file` is ready for `flags` within `wait`.
-fn ready(file: &File, flags: PollFlags, wait: Duration) -> Result<bool> {
-    let timeout = Timespec::try_from(wait).ok();
-    let mut fds = [PollFd::new(file, flags)];
-    let n = poll(&mut fds, timeout.as_ref()).context("waiting for the serial port")?;
-    let revents = fds.first().map_or(PollFlags::empty(), PollFd::revents);
-    if revents.intersects(PollFlags::HUP | PollFlags::ERR) && !revents.contains(PollFlags::IN) {
-        bail!("the serial port hung up");
-    }
-    Ok(n > 0)
 }
 
 /// The target's answer to `code`, from a line of its status terminal:
