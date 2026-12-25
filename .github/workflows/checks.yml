@@ -29,7 +29,7 @@ jobs:
         run: nix develop -c checks '^(tests-.*|clippy-.*|treefmt|eval-disks|eval-metadata|secure-boot-keys)$'
 
   preflight:
-    name: Disk safety (NixOS VMs)
+    name: Disk safety, recovery and installation (NixOS VMs)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -41,5 +41,6 @@ jobs:
       - name: Allow the sandboxed QEMU tests to use the runner's KVM device
         run: sudo chmod 0666 /dev/kvm
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-      - name: Check preflight on disposable virtual disks
-        run: nix build --no-link -L .#checks.x86_64-linux.vm-preflight
+      - name: Exercise preflight refusals, disk retries, socket recovery and a full boot
+        # Evaluate one VM at a time and share the installer build between tests.
+        run: nix develop -c checks '^vm-(preflight|disko|inventory|rebind|install-hooks)$'
