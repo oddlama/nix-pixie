@@ -17,6 +17,8 @@ iroh = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
 noq-udp = { version = "1.4.0", default-features = false }
 mdns-sd = "0.21.7"
 n0-error = "1.0.3"
+# Safe thread-local signal masking while reclaiming the hook's terminal.
+nix = { version = "0.31.4", default-features = false, features = ["signal"] }
 nix-pixie-proto = { version = "0.1.0", path = "../nix-pixie-proto" }
 rand = "0.10.4"
 rpassword = "7.5.5"

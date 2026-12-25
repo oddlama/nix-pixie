@@ -180,7 +180,9 @@ async fn report_stops_at_the_hook_that_ran_but_failed() {
 }
 
 #[tokio::test]
-async fn cancelling_a_running_hook_removes_its_private_directory() {
+async fn cancelling_a_running_hook_stops_its_descendants_and_removes_its_private_directory() {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
     use tokio::time::{Duration, sleep};
 
     let dir = private_ram_dir().unwrap();
@@ -189,22 +191,39 @@ async fn cancelling_a_running_hook_removes_its_private_directory() {
         &[(
             "wait",
             Step::Approve,
-            r#"echo secret > "$PIXIE_OUT/host-key"; ln -s "$PIXIE_OUT" out; exec sleep 30"#,
+            r#"echo secret > "$PIXIE_OUT/host-key"
+               echo $$ > pids
+               sh -c 'sleep 10 & echo "$$ $!" >> pids; ln -s "$PIXIE_OUT" out; wait' &
+               wait"#,
         )],
     );
     let out = dir.path().join("out");
-    let scratch = tokio::select! {
+    let (scratch, processes) = tokio::select! {
         result = runner.after(Step::Approve, None) => panic!("hook exited: {result:?}"),
         () = sleep(Duration::from_secs(5)) => panic!("hook did not start"),
         path = async {
             while !out.join("host-key").exists() {
                 sleep(Duration::from_millis(10)).await;
             }
-            std::fs::read_link(&out).unwrap()
+            let processes = std::fs::read_to_string(dir.path().join("pids")).unwrap()
+                .split_whitespace()
+                .map(|pid| {
+                    let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
+                    (pid, pidfd_open(pid, PidfdFlags::empty()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            (std::fs::read_link(&out).unwrap(), processes)
         } => path,
     };
     assert!(!scratch.parent().unwrap().try_exists().unwrap());
     assert_eq!(runner.report()[0]["ran"], true);
+    // A pidfd becomes readable on exit, even before an orphan is reaped.
+    assert_eq!(processes.len(), 3);
+    for (pid, fd) in processes {
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let timeout = Duration::from_secs(1).try_into().unwrap();
+        assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1, "{pid} survived");
+    }
 }
 
 #[tokio::test]

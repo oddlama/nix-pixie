@@ -27,6 +27,8 @@ use crate::target::{self, Target};
 use crate::ui;
 use crate::{nix, nixlog};
 
+mod process;
+
 /// The install's own steps, in the order they happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Step {
@@ -809,8 +811,7 @@ impl Runner {
             .env("PIXIE_CONTEXT", &context_file)
             .env("PIXIE_OUT", &out)
             .env("PIXIE_HOOK", name)
-            .stdout(Stdio::from(std::io::stderr()))
-            .kill_on_drop(true);
+            .stdout(Stdio::from(std::io::stderr()));
         // This very binary, for `"$PIXIE" target exec`.
         if let Ok(pixie) = std::env::current_exe() {
             command.env("PIXIE", pixie);
@@ -823,10 +824,12 @@ impl Runner {
             }
             None => None,
         };
-        let mut child = command
-            .spawn()
+        let mut child = process::HookProcess::spawn(&mut command)
             .with_context(|| format!("running hook {name}"))?;
         self.ran.insert(name.to_string());
+        child
+            .foreground()
+            .with_context(|| format!("giving hook {name} the terminal"))?;
         // Serves the hook's requests for the target until it exits.
         let status = loop {
             let accept = async {
@@ -835,16 +838,20 @@ impl Runner {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {
-                status = child.wait() => break status.with_context(|| format!("running hook {name}"))?,
-                accepted = accept => {
-                    let (request, _) = accepted.context("accepting a request of the hook")?;
-                    if let Some(target) = target {
-                        target::serve(request, target).await?;
-                    }
+            let (request, _) = tokio::select! {
+                status = child.wait() => break status,
+                accepted = accept => accepted.context("accepting a request of the hook")?,
+            };
+            if let Some(target) = target {
+                // Drain an in-flight reply even on normal hook exit, but
+                // keep handling Ctrl-C while the target is busy.
+                tokio::select! {
+                    result = target::serve(request, target) => result?,
+                    Err(error) = child.watch() => break Err(error),
                 }
             }
-        };
+        }
+        .with_context(|| format!("running hook {name}"))?;
         if !status.success() {
             bail!("hook {name} failed ({status})");
         }

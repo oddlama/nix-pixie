@@ -643,7 +643,7 @@ pub async fn retrying<T>(
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        if !interactive() || input_ended() {
+        if crate::exit::was_interrupted() || !interactive() || input_ended() {
             return Err(error);
         }
         show(vec![paint(&format!("{error:#}"), Tone::Bad)]);

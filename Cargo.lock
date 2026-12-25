@@ -2463,6 +2463,7 @@ dependencies = [
  "iroh",
  "mdns-sd",
  "n0-error",
+ "nix",
  "nix-pixie-proto",
  "noq-udp",
  "rand 0.10.4",

@@ -254,6 +254,20 @@ fn stopping_serve_is_an_interrupt_not_a_success() {
     run.check(child, 130, "other");
 }
 
+/// Give a subprocess its own controlling terminal, never the tester's.
+fn session(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-c",
+        "import os,sys,fcntl,termios
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+os.execv(sys.argv[1], sys.argv[1:])",
+    ])
+    .arg(program);
+    cmd
+}
+
 #[test]
 fn interrupting_the_editor_restores_the_terminal_without_another_key() {
     for interrupt in [None, Some(Signal::INT), Some(Signal::TERM)] {
@@ -263,18 +277,8 @@ fn interrupting_the_editor_restores_the_terminal_without_another_key() {
         let run = Run::new();
         let slave = File::options().read(true).write(true).open(port).unwrap();
         let before = termios::tcgetattr(&slave).unwrap();
-        // Give the editor its own controlling terminal, never the tester's.
-        let mut session = Command::new("python3");
-        session.args([
-            "-c",
-            "import os,sys,fcntl,termios
-os.setsid()
-fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-os.execv(sys.argv[1], sys.argv[1:])",
-            PIXIE,
-        ]);
         let child = run
-            .configure(session, "pair")
+            .configure(session(PIXIE), "pair")
             .args(["--target", "127.0.0.1"])
             .env("TERM", "xterm")
             .stdin(slave.try_clone().unwrap())
@@ -297,5 +301,101 @@ os.execv(sys.argv[1], sys.argv[1:])",
         assert_eq!(before.local_modes, after.local_modes);
         assert_eq!(before.input_modes, after.input_modes);
         assert_eq!(before.output_modes, after.output_modes);
+    }
+}
+
+/// The controller side of the PTY, run in a separate session by the test below.
+async fn run_interactive_hook(case: &str) {
+    use nix_pixie::hooks::{Context, Runner, Step};
+    use nix_pixie::metadata::Hook;
+    use rustix::process::getpgrp;
+
+    let hook = Hook {
+        command: "sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"test -t 0 && test -t 1 && test -t 2 || exit 1
+            echo $$ > leader
+            stty -echo || exit 1
+            printf 'hook input: '
+            read -r answer || exit 1
+            stty echo
+            echo "$answer" > "$PIXIE_OUT/id""#
+                .into(),
+        ],
+        after: vec![],
+        before: vec![],
+    };
+    let mut runner = Runner::new(
+        [("ask".into(), hook)].into(),
+        [("ask".into(), "sh".into())].into(),
+        ".".into(),
+        Context::default(),
+    )
+    .unwrap();
+    let before = termios::tcgetattr(std::io::stdin()).unwrap();
+    assert_eq!(termios::tcgetpgrp(std::io::stdin()).unwrap(), getpgrp());
+    tokio::select! {
+        biased;
+        () = nix_pixie::shutdown_signal() => assert_eq!(case, "cancel"),
+        result = runner.after(Step::Approve, None) => {
+            if case == "interrupt" {
+                assert!(result.is_err());
+                assert_eq!(nix_pixie::exit::failure(), 130);
+            } else {
+                result.unwrap();
+                assert_eq!(runner.context.id.as_deref(), Some("answer"));
+            }
+        }
+        () = tokio::time::sleep(Duration::from_secs(2)) => panic!("hook stuck"),
+    }
+    assert_eq!(termios::tcgetpgrp(std::io::stdin()).unwrap(), getpgrp());
+    assert_eq!(
+        termios::tcgetattr(std::io::stdin()).unwrap().local_modes,
+        before.local_modes
+    );
+    eprintln!("controller foreground again");
+}
+
+#[tokio::test]
+async fn interactive_hook_gets_and_returns_the_foreground_terminal() {
+    const CASE: &str = "PIXIE_TEST_INTERACTIVE_HOOK";
+    if let Ok(case) = std::env::var(CASE) {
+        return run_interactive_hook(&case).await;
+    }
+    for case in ["input", "cancel", "interrupt"] {
+        let Some((mut master, port)) = pty() else {
+            return;
+        };
+        let run = Run::new();
+        let slave = File::options().read(true).write(true).open(port).unwrap();
+        let mut child = session(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interactive_hook_gets_and_returns_the_foreground_terminal",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .current_dir(&run.0)
+            .stdin(slave.try_clone().unwrap())
+            .stderr(slave)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // The hook's stdout, unlike the controller's, goes to the terminal.
+        read_until(&mut master, "hook input: ");
+        let leader: i32 = run
+            .wait_for_file(&mut child, "leader")
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(termios::tcgetpgrp(&master).unwrap().as_raw_pid(), leader);
+        match case {
+            "cancel" => signal(&child, Signal::TERM),
+            "interrupt" => master.write_all(b"\x03").unwrap(),
+            _ => master.write_all(b"answer\n").unwrap(),
+        }
+        read_until(&mut master, "controller foreground again");
+        assert!(child.wait().unwrap().success());
     }
 }
