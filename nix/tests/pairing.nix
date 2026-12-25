@@ -57,8 +57,7 @@ pkgs.testers.runNixOSTest {
         return target.succeed("cat /run/nix-pixie/code").strip()
 
     def next_code(old):
-        target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {old}")
-        return current_code()
+        return target.wait_until_succeeds(f"grep -Fvx -- '{old}' /run/nix-pixie/code").strip()
 
     def pair(code, discovery="both"):
         out = controller.succeed(as_alice(f"nix-pixie controller pair --yes --discovery {discovery} --code {code}"))

@@ -89,7 +89,7 @@ pkgs.testers.runNixOSTest {
         assert report["label"] == "server", report
         assert report["addrs"] and all(a.startswith("[fe80::") for a in report["addrs"]), report
         # Wait for the session to end and a fresh code to appear.
-        server.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {code}")
+        server.wait_until_succeeds(f"grep -Fvx -- '{code}' /run/nix-pixie/code")
 
     def failed_activations():
         return int(laptop.succeed("journalctl -u NetworkManager | grep -c 'eth1): Activation: failed' || true").strip())
@@ -170,7 +170,7 @@ pkgs.testers.runNixOSTest {
         assert failed_activations() == failures, "NetworkManager failed the activation"
         assert link_local_deletions() == deletions, laptop.succeed("tail -20 /tmp/ip-events")
         server.succeed("test -L /mnt/nix/var/nix/profiles/system")
-        server.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {code}")
+        server.wait_until_succeeds(f"grep -Fvx -- '{code}' /run/nix-pixie/code")
 
     with subtest("without the advertisements, NetworkManager drops the link-local address on each failed activation"):
         server.succeed("systemctl stop nix-pixie-lonely-links.service nix-pixie-advertise@eth1.service")

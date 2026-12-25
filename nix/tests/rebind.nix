@@ -109,8 +109,7 @@ pkgs.testers.runNixOSTest {
         assert target.succeed("cat /run/facter-calls").splitlines() == ["called"]
 
     with subtest("the listener accepts the next pairing as well"):
-        target.wait_until_succeeds(f'test -s /run/nix-pixie/code && test "$(cat /run/nix-pixie/code)" != {code}')
-        again = target.succeed("cat /run/nix-pixie/code").strip()
+        again = target.wait_until_succeeds(f"grep -Fvx -- '{code}' /run/nix-pixie/code").strip()
         report = json.loads(controller.succeed(f"nix-pixie controller pair --code {again} --yes --no-relay"))
         assert report["target"] == identity, report
   '';

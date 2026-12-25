@@ -231,8 +231,9 @@ pkgs.testers.runNixOSTest {
         # No relay is in reach here: typed on tty1, `relay off` gets a
         # short code for this network instead.
         target.send_chars("relay off\n")
-        target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {code}")
-        code = target.succeed("cat /run/nix-pixie/code").strip()
+        # The old file disappears before the new one arrives. Test and
+        # capture the changed line in a single read; a failed read must retry.
+        code = target.wait_until_succeeds(f"grep -Fvx -- '{code}' /run/nix-pixie/code").strip()
         assert len(code.split("-")[0]) <= 2, code
         target.wait_until_succeeds(f"grep -qF 'Pairing code:  {code}' /dev/vcs1", timeout=30)
         target.succeed("grep -qF 'now using no relay' /dev/vcs1")

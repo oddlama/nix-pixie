@@ -104,7 +104,7 @@ pkgs.testers.runNixOSTest {
         return target.succeed("cat /run/nix-pixie/code").strip()
 
     def next_code(old):
-        target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {old}")
+        target.wait_until_succeeds(f"grep -Fvx -- '{old}' /run/nix-pixie/code")
 
     def pair_for_report(machine):
         current = code()

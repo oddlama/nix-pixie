@@ -66,7 +66,7 @@ pkgs.testers.runNixOSTest {
           return target.succeed("cat /run/nix-pixie/code").strip()
 
       def next_code(old):
-          target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {old}")
+          target.wait_until_succeeds(f"grep -Fvx -- '{old}' /run/nix-pixie/code")
 
       def pair(current, args, expect_success=True):
           cmd = f"su - alice -c 'nix-pixie controller pair --code {current} --yes {args} 2>&1'"
@@ -146,7 +146,7 @@ pkgs.testers.runNixOSTest {
           controller.succeed("systemctl kill -s INT interrupted")
           assert finished("interrupted") != "success"
           # Closed on purpose, not lost: the target doesn't wait for it.
-          target.wait_until_succeeds(f"test -s /run/nix-pixie/code && test \"$(cat /run/nix-pixie/code)\" != {current}", timeout=30)
+          target.wait_until_succeeds(f"grep -Fvx -- '{current}' /run/nix-pixie/code", timeout=30)
           target.fail("journalctl -u nix-pixie-agent | grep -q 'waiting for it to come back'")
 
       with subtest("a push outlives the network going away for longer than a connection does"):

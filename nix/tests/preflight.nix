@@ -91,7 +91,7 @@ pkgs.testers.runNixOSTest {
         assert "This erases everything" not in out, out
         assert writes() == before, "sectors written or discarded"
         assert not target.succeed("lsblk -dnro PTTYPE,FSTYPE /dev/vdb /dev/vdc").strip()
-        target.wait_until_succeeds(f'test -s /run/nix-pixie/code && test "$(cat /run/nix-pixie/code)" != {code}')
+        target.wait_until_succeeds(f"grep -Fvx -- '{code}' /run/nix-pixie/code")
 
     with subtest("a matched machine needs an actual boot check"):
         refused("", "no hook runs after `boot`")
