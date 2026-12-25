@@ -122,6 +122,12 @@
                   NIX_PIXIE_IP = lib.getExe' pkgs.iproute2 "ip";
                   NIX_PIXIE_SSH_KEYSCAN = lib.getExe' pkgs.openssh "ssh-keyscan";
                 };
+                # Exercise real index locking and terminal job control in
+                # the sandbox as well as in the devshell.
+                drvConfig.mkDerivation.nativeBuildInputs = [
+                  pkgs.gitMinimal
+                  pkgs.python3
+                ];
                 depsDrvConfig.env.RUSTFLAGS = "-D warnings";
               };
             };
