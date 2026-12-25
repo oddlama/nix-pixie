@@ -10,8 +10,10 @@
 use std::path::PathBuf;
 
 use nix_pixie::disko::*;
+use nix_pixie::inventory::mark_formatted;
+use nix_pixie::state::StateDir;
 use nix_pixie_proto::ctrl::DiskAssignment;
-use nix_pixie_proto::inventory::Disk;
+use nix_pixie_proto::inventory::{Content, Disk};
 
 fn assignment(role: &str, device: &str) -> DiskAssignment {
     DiskAssignment {
@@ -62,13 +64,17 @@ fn links_like_udev_and_replaces_atomically() {
     let _ = std::fs::remove_dir_all(&dir);
     let by_pixie = dir.join("disk/by-pixie");
 
+    let plan = plan("vdb");
+    assert!(plan.check_links(&by_pixie).is_err());
     link(&by_pixie, "main", "vdb").unwrap();
+    plan.check_links(&by_pixie).unwrap();
     assert_eq!(
         std::fs::read_link(by_pixie.join("main")).unwrap(),
         PathBuf::from("../../vdb")
     );
     // A second install with another disk replaces the link.
     link(&by_pixie, "main", "vdc").unwrap();
+    assert!(plan.check_links(&by_pixie).is_err());
     assert_eq!(
         std::fs::read_link(by_pixie.join("main")).unwrap(),
         PathBuf::from("../../vdc")
@@ -81,43 +87,252 @@ fn links_like_udev_and_replaces_atomically() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[test]
-fn refuses_disks_that_are_gone_or_in_use_right_now() {
-    let disk = |name: &str| Disk {
-        name: name.into(),
-        diskseq: 1,
+fn plan(device: &str) -> DiskPlan {
+    DiskPlan {
+        disks: vec![assignment("main", device)],
+        labels: ["disk-main-root".into(), "zroot".into()].into(),
+    }
+}
+
+fn disk() -> Disk {
+    Disk {
+        name: "vdb".into(),
+        diskseq: 12,
+        by_id: vec!["virtio-one".into(), "wwn-one".into()],
+        serial: Some("one".into()),
         size_bytes: 1 << 30,
         ..Disk::default()
-    };
-    let present = vec![
+    }
+}
+
+fn installed() -> Disk {
+    Disk {
+        partition_table: Some("gpt".into()),
+        partition_table_uuid: Some("original".into()),
+        contents: vec![Content {
+            device: "vdb1".into(),
+            partlabel: Some("disk-main-root".into()),
+            fstype: Some("ext4".into()),
+            uuid: Some("filesystem".into()),
+            ..Content::default()
+        }],
+        mounts: vec!["/mnt".into()],
+        ..disk()
+    }
+}
+
+#[test]
+fn checks_both_inventories_not_just_the_current_name_and_installability() {
+    let plan = plan("vdb");
+    let original = [disk()];
+    plan.check(&original, &original).unwrap();
+    assert!(plan.check(&original, &[]).is_err());
+    assert!(plan.check(&[], &original).is_err());
+    for changed in [
         Disk {
-            mounts: vec!["/iso".into()],
-            ..disk("vda")
+            diskseq: 13,
+            ..disk()
         },
-        disk("vdb"),
         Disk {
-            mounts: vec!["/mnt".into()],
-            formatted_this_boot: true,
-            ..disk("vdc")
+            diskseq: 0,
+            ..disk()
+        },
+        Disk {
+            serial: None,
+            ..disk()
+        },
+        Disk {
+            serial: Some("two".into()),
+            ..disk()
+        },
+        Disk {
+            by_id: vec!["virtio-one".into()],
+            ..disk()
+        },
+        Disk {
+            size_bytes: 2 << 30,
+            ..disk()
         },
         Disk {
             read_only: true,
-            ..disk("sr0")
+            ..disk()
+        },
+        Disk {
+            mounts: vec!["/iso".into()],
+            ..disk()
+        },
+        Disk {
+            mounts: vec!["[SWAP]".into()],
+            ..disk()
+        },
+        Disk {
+            partition_table: Some("gpt".into()),
+            ..disk()
+        },
+        Disk {
+            contents: vec![Content::default()],
+            ..disk()
+        },
+        Disk {
+            formatted_this_boot: true,
+            ..disk()
+        },
+    ] {
+        let changed = [changed];
+        assert!(plan.check(&original, &changed).is_err(), "{changed:?}");
+        assert!(plan.check(&changed, &original).is_err(), "{changed:?}");
+        if !changed[0].installable() {
+            assert!(plan.check(&changed, &changed).is_err());
+        }
+    }
+    let anonymous = [Disk {
+        serial: None,
+        by_id: vec![],
+        ..disk()
+    }];
+    plan.check(&anonymous, &anonymous).unwrap();
+    let mut replaced = anonymous.clone();
+    replaced[0].diskseq += 1;
+    assert!(plan.check(&anonymous, &replaced).is_err());
+}
+
+#[test]
+fn approval_to_wipe_data_does_not_cover_different_data_or_mounts() {
+    let plan = plan("vdb");
+    let original = [Disk {
+        formatted_this_boot: true,
+        ..installed()
+    }];
+    plan.check(&original, &original).unwrap();
+    let mut changed = original.clone();
+    changed[0].contents[0].uuid = Some("new-filesystem".into());
+    assert!(plan.check(&original, &changed).is_err());
+    let mut changed = original.clone();
+    changed[0].partition_table_uuid = Some("different".into());
+    assert!(plan.check(&original, &changed).is_err());
+    let mut changed = original.clone();
+    changed[0].mounts.push("/elsewhere".into());
+    assert!(plan.check(&original, &changed).is_err());
+}
+
+#[test]
+fn late_clashes_and_ambiguous_targets_are_refused_but_unrelated_changes_are_fine() {
+    let original = [disk()];
+    let plan = plan("vdb");
+    let mut present = [
+        disk(),
+        Disk {
+            name: "vdc".into(),
+            diskseq: 13,
+            by_id: vec!["virtio-two".into()],
+            ..disk()
         },
     ];
-    assert_eq!(
-        check_present(&[assignment("main", "vdb")], &present),
-        Ok(())
+    plan.check(&original, &present).unwrap();
+    present[1].contents = installed().contents;
+    let reason = plan.check(&original, &present).unwrap_err();
+    assert!(reason.contains("vdc (disk-main-root)"), "{reason}");
+    present[1].contents = vec![Content {
+        fstype: Some("zfs_member".into()),
+        label: Some("zroot".into()),
+        ..Content::default()
+    }];
+    assert!(
+        plan.check(&original, &present)
+            .unwrap_err()
+            .contains("vdc (zroot)")
     );
-    // Mounted by an earlier attempt during this boot.
+    present[1].contents.clear();
+    present[1].by_id.push("wwn-one".into());
+    assert!(plan.check(&original, &present).is_err());
+    present[1].by_id.clear();
+    present[1].diskseq = 12;
+    assert!(plan.check(&original, &present).is_err());
+    present[1].diskseq = 13;
+    present[1].name = "vdb".into();
+    assert!(plan.check(&original, &present).is_err());
+}
+
+#[test]
+fn every_assignment_is_checked_even_if_the_first_disk_still_matches() {
+    let mut plan = plan("vdb");
+    plan.disks.push(DiskAssignment {
+        link: false,
+        ..assignment("data", "vdc")
+    });
+    let original = [
+        disk(),
+        Disk {
+            name: "vdc".into(),
+            diskseq: 13,
+            by_id: vec!["virtio-two".into()],
+            ..disk()
+        },
+    ];
+    let mut fresh = original.clone();
+    fresh.reverse();
     assert_eq!(
-        check_present(&[assignment("main", "vdc")], &present),
-        Ok(())
+        plan.check(&original, &fresh).unwrap(),
+        [&original[0], &original[1]]
     );
-    for (device, why) in [("vda", "in use"), ("sr0", "read-only"), ("vdz", "gone")] {
-        let err = check_present(&[assignment("main", device)], &present).unwrap_err();
-        assert!(err.contains(why), "{device}: {err}");
+    fresh[0].diskseq += 1;
+    assert!(plan.check(&original, &fresh).unwrap_err().contains("vdc"));
+}
+
+#[test]
+fn only_the_exact_successful_install_is_trusted_across_agent_restarts() {
+    let dir = nix_pixie::state::private_dir().unwrap();
+    let state = StateDir::create(dir.path().to_owned()).unwrap();
+    let plan = plan("vdb");
+    let original = [disk()];
+    for bad in ["vdb", "{broken"] {
+        state.write("formatted", bad).unwrap();
+        assert_eq!(formatted(&state), Vec::<Disk>::new());
     }
+    let replaced = Disk {
+        diskseq: 14,
+        ..installed()
+    };
+    assert!(
+        plan.record_success(&state, &original, std::slice::from_ref(&replaced))
+            .is_err()
+    );
+    assert_eq!(formatted(&state), Vec::<Disk>::new());
+    plan.record_success(&state, &original, &[installed()])
+        .unwrap();
+    let saved = formatted(&StateDir::create(dir.path().to_owned()).unwrap());
+    let mut retry = [installed()];
+    mark_formatted(&mut retry, &saved);
+    assert!(retry[0].formatted_this_boot && retry[0].installable() && retry[0].has_data());
+    plan.check(&retry, &retry).unwrap();
+    let mut untrusted = [
+        replaced,
+        Disk {
+            by_id: vec![],
+            ..installed()
+        },
+        Disk {
+            mounts: vec!["/other".into()],
+            ..installed()
+        },
+        Disk {
+            contents: vec![],
+            ..installed()
+        },
+        Disk {
+            serial: None,
+            ..installed()
+        },
+    ];
+    mark_formatted(&mut untrusted, &saved);
+    assert!(
+        untrusted
+            .iter()
+            .all(|d| !d.formatted_this_boot && !d.installable())
+    );
+    let previous = serde_json::json!({"boot_id":"earlier-boot", "disks":saved});
+    state.write("formatted", &previous.to_string()).unwrap();
+    assert_eq!(formatted(&state), Vec::<Disk>::new());
 }
 
 #[test]

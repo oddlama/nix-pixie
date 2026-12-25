@@ -13,15 +13,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
-
-use crate::child;
-use crate::plan;
 use nix_pixie_proto::ctrl::{DiskAssignment, KeyFile};
 use nix_pixie_proto::inventory::Disk;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::child;
 use crate::inventory;
-use crate::net::Stream;
+use crate::net::{Stream, sanitise};
+use crate::plan;
 use crate::state::StateDir;
 use crate::store::{self, is_store_path};
 
@@ -30,22 +30,31 @@ pub const BY_PIXIE: &str = "/dev/disk/by-pixie";
 /// State file listing the disks formatted during this boot.
 const FORMATTED: &str = "formatted";
 
-/// Disks nix-pixie formatted during this boot (kernel names). Kept in the
-/// state directory, which is on tmpfs, so it lasts exactly one boot and
-/// survives agent restarts.
-pub fn formatted(state: &StateDir) -> BTreeSet<String> {
-    state.read(FORMATTED).map_or_else(BTreeSet::new, |text| {
-        text.lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
+/// Post-disko snapshots survive agent restarts. Disk sequence numbers are
+/// only unique within a boot, even if a custom state directory outlives it.
+#[derive(Serialize, Deserialize)]
+struct Formatted {
+    boot_id: String,
+    disks: Vec<Disk>,
 }
 
-fn remember_formatted(state: &StateDir, disks: &[DiskAssignment]) -> Result<()> {
-    let mut all = formatted(state);
-    all.extend(disks.iter().map(|d| d.device.clone()));
-    state.write(FORMATTED, &all.into_iter().collect::<Vec<_>>().join("\n"))
+fn boot_id() -> Result<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .context("reading the Linux boot ID")?;
+    anyhow::ensure!(!id.trim().is_empty(), "missing Linux boot ID");
+    Ok(id.trim().to_owned())
+}
+
+/// Legacy name-only files, damaged files and other boots grant no trust.
+pub fn formatted(state: &StateDir) -> Vec<Disk> {
+    let Some(saved) = state
+        .read(FORMATTED)
+        .and_then(|text| serde_json::from_str::<Formatted>(&text).ok())
+        .filter(|saved| boot_id().is_ok_and(|id| id == saved.boot_id))
+    else {
+        return Vec::new();
+    };
+    saved.disks
 }
 
 /// A role or kernel name we are willing to put into a path.
@@ -56,39 +65,171 @@ pub fn is_plain_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Checks `disks` against a fresh look at the machine and links the agnostic
-/// ones. `Err` is a reason for the operator.
-pub async fn prepare(
-    disks: &[DiskAssignment],
-    labels: &[String],
-    formatted: &BTreeSet<String>,
-) -> Result<(), String> {
-    check_assignments(disks)?;
-    let present = inventory::disks(formatted)
+/// A single formatting request. Keep the labels as well as the assignments:
+/// another disk can introduce a clash while the controller is away.
+pub struct DiskPlan {
+    pub disks: Vec<DiskAssignment>,
+    pub labels: BTreeSet<String>,
+}
+
+impl DiskPlan {
+    /// Both checks use the inventory sent at pairing, never a new baseline
+    /// taken at preparation. Only selected disks have to be unchanged.
+    pub fn check<'a>(
+        &self,
+        original: &'a [Disk],
+        present: &'a [Disk],
+    ) -> Result<Vec<&'a Disk>, String> {
+        check_assignments(&self.disks)?;
+        let mut selected = Vec::new();
+        for assignment in &self.disks {
+            let (before, now) = same_device(&assignment.device, original, present)?;
+            if let Some(reason) = plan::unusable(before).or_else(|| plan::unusable(now)) {
+                return Err(reason);
+            }
+            if before != now {
+                return Err(format!(
+                    "{} changed since pairing; check its contents and mounts, then pair again",
+                    assignment.device
+                ));
+            }
+            selected.push(now);
+        }
+        let formatting = self.disks.iter().map(|d| d.device.as_str()).collect();
+        plan::check_name_clashes(&self.labels, &formatting, original)?;
+        plan::check_name_clashes(&self.labels, &formatting, present)?;
+        Ok(selected)
+    }
+
+    async fn revalidate(&self, state: &StateDir, original: &[Disk]) -> Result<(), String> {
+        let present = inventory::disks(&formatted(state))
+            .await
+            .map_err(|e| format!("can't list the disks: {e:#}"))?;
+        let selected = self.check(original, &present)?;
+        for disk in selected.iter().filter(|d| !d.has_data()) {
+            check_empty(&disk.name).await?;
+        }
+        // Catch a name reused while lsblk or a later probe was still running.
+        for disk in selected {
+            let path = format!("/sys/class/block/{}/diskseq", disk.name);
+            let seq = std::fs::read_to_string(&path).map_err(|e| format!("reading {path}: {e}"))?;
+            if seq.trim().parse::<u64>() != Ok(disk.diskseq) {
+                return Err(format!("{} changed during the disk check", disk.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the plan before creating any role links.
+    pub async fn prepare(&self, state: &StateDir, original: &[Disk]) -> Result<(), String> {
+        self.revalidate(state, original).await?;
+        for disk in self.disks.iter().filter(|d| d.link) {
+            link(Path::new(BY_PIXIE), &disk.role, &disk.device)
+                .map_err(|e| format!("linking {BY_PIXIE}/{}: {e:#}", disk.role))?;
+        }
+        Ok(())
+    }
+
+    /// Don't run a script through a role link that was replaced after preparation.
+    pub fn check_links(&self, dir: &Path) -> Result<(), String> {
+        for disk in self.disks.iter().filter(|d| d.link) {
+            let path = dir.join(&disk.role);
+            let expected = Path::new("../..").join(&disk.device);
+            if !std::fs::read_link(&path).is_ok_and(|target| target == expected) {
+                return Err(format!(
+                    "{} no longer points to {}",
+                    path.display(),
+                    disk.device
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only after successful disko: the contents and mounts should now be
+    /// different, but a replacement device must not inherit retry permission.
+    pub fn record_success(
+        &self,
+        state: &StateDir,
+        original: &[Disk],
+        after: &[Disk],
+    ) -> Result<()> {
+        let mut disks = formatted(state);
+        for assignment in &self.disks {
+            let (_, disk) =
+                same_device(&assignment.device, original, after).map_err(anyhow::Error::msg)?;
+            disks.retain(|d| d.name != disk.name);
+            disks.push(disk.clone());
+        }
+        let saved = Formatted {
+            boot_id: boot_id()?,
+            disks,
+        };
+        state.write(FORMATTED, &serde_json::to_string(&saved)?)
+    }
+}
+
+/// lsblk can read stale udev properties. Before relying on an approval for
+/// an empty disk, also probe the device directly in read-only listing mode.
+async fn check_empty(name: &str) -> Result<(), String> {
+    let output = tokio::process::Command::new("wipefs")
+        .args(["--no-act", "--noheadings", "--output", "TYPE", "--"])
+        .arg(Path::new("/dev").join(name))
+        .output()
         .await
-        .map_err(|e| format!("can't list the disks: {e:#}"))?;
-    check_present(disks, &present)?;
-    let formatting = disks.iter().map(|d| d.device.as_str()).collect();
-    plan::check_name_clashes(&labels.iter().cloned().collect(), &formatting, &present)?;
-    for disk in disks.iter().filter(|d| d.link) {
-        link(Path::new(BY_PIXIE), &disk.role, &disk.device)
-            .map_err(|e| format!("linking {BY_PIXIE}/{}: {e:#}", disk.role))?;
+        .map_err(|e| format!("checking {name} for signatures with wipefs: {e}"))?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "wipefs could not confirm that {name} is empty ({}): {}",
+            output.status,
+            sanitise(&String::from_utf8_lossy(&output.stderr), 160)
+        ));
+    }
+    if !output.stdout.is_empty() {
+        return Err(format!(
+            "{name} contains signatures missing from the inventory; inspect it and pair again"
+        ));
     }
     Ok(())
 }
 
-/// Every disk must be `present` and installable right now.
-pub fn check_present(disks: &[DiskAssignment], present: &[Disk]) -> Result<(), String> {
-    for wanted in disks {
-        let disk = present
-            .iter()
-            .find(|d| d.name == wanted.device)
-            .ok_or_else(|| format!("{} is gone", wanted.device))?;
-        if let Some(reason) = plan::unusable(disk) {
-            return Err(reason);
-        }
+/// Match the Linux disk incarnation, not just its reusable kernel name.
+fn same_device<'a>(
+    name: &str,
+    original: &'a [Disk],
+    present: &'a [Disk],
+) -> Result<(&'a Disk, &'a Disk), String> {
+    let before = unique_disk(original, name)?;
+    let now = unique_disk(present, name)?;
+    if before.diskseq != now.diskseq
+        || before.by_id != now.by_id
+        || before.serial != now.serial
+        || before.size_bytes != now.size_bytes
+    {
+        return Err(format!(
+            "{name} changed identity or size since pairing; inspect it and pair again"
+        ));
     }
-    Ok(())
+    Ok((before, now))
+}
+
+fn unique_disk<'a>(disks: &'a [Disk], name: &str) -> Result<&'a Disk, String> {
+    let disk = disks
+        .iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| format!("{name} is gone or wasn't in the original inventory"))?;
+    if disk.diskseq == 0 {
+        return Err(format!("{name} has no Linux disk sequence number"));
+    }
+    let matches = disks.iter().filter(|other| {
+        other.name == name
+            || other.diskseq == disk.diskseq
+            || other.by_id.iter().any(|id| disk.by_id.contains(id))
+    });
+    if matches.count() != 1 {
+        return Err(format!("{name} has an ambiguous disk identity"));
+    }
+    Ok(disk)
 }
 
 /// Names must be plain, and no role or disk may appear twice.
@@ -125,7 +266,7 @@ pub fn link(dir: &Path, role: &str, device: &str) -> Result<()> {
     Ok(())
 }
 
-/// Runs the disko `script` for the prepared `disks`, sending its output to the
+/// Runs the disko `script` for the prepared `plan`, sending its output to the
 /// controller as it comes. The outer `Result` is about the control stream;
 /// the inner one is disko's outcome, as a reason for the operator. After a
 /// success, the key files it read stay for later hooks, until the returned
@@ -134,7 +275,8 @@ pub async fn run(
     state: &StateDir,
     stream: &mut Stream,
     script: &str,
-    disks: &[DiskAssignment],
+    plan: &DiskPlan,
+    original: &[Disk],
     key_files: &[KeyFile],
 ) -> Result<Result<KeyFiles, String>> {
     if !is_store_path(script) {
@@ -149,20 +291,32 @@ pub async fn run(
     if !valid {
         return Ok(Err(format!("{script} is not in the live store")));
     }
-    // Before anything happens: once disko has started, these disks hold
-    // nothing but this attempt, even if it fails halfway.
-    if let Err(e) = remember_formatted(state, disks) {
-        return Ok(Err(format!("{e:#}")));
-    }
-
     let written = match write_key_files(key_files) {
         Ok(written) => KeyFiles { paths: written },
         Err(reason) => return Ok(Err(reason)),
     };
+    // The control connection may have been away for minutes. Check again
+    // after store validation and key setup, immediately before spawning.
+    if let Err(reason) = plan
+        .revalidate(state, original)
+        .await
+        .and_then(|()| plan.check_links(Path::new(BY_PIXIE)))
+    {
+        return Ok(Err(reason));
+    }
     info!(%script, key_files = written.paths.len(), "running disko");
-    let result = child::run("disko", tokio::process::Command::new(script), stream).await;
-    // A failed attempt's keys are wiped (dropped) now; the next brings its own.
-    Ok(result?.map(|()| written))
+    if let Err(reason) = child::run("disko", tokio::process::Command::new(script), stream).await? {
+        return Ok(Err(reason));
+    }
+    let saved = inventory::disks(&[])
+        .await
+        .and_then(|after| plan.record_success(state, original, &after));
+    if let Err(e) = saved {
+        return Ok(Err(format!(
+            "disko ran but recording the formatted disks failed: {e:#}"
+        )));
+    }
+    Ok(Ok(written))
 }
 
 /// The key files disko read, kept on the installer's RAM disks for the

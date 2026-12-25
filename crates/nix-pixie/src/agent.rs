@@ -20,6 +20,7 @@ use nix_pixie_proto::ctrl::{
     Shutdown, StreamRequest, TargetMsg,
 };
 use nix_pixie_proto::frame::{FrameError, read_frame, write_frame};
+use nix_pixie_proto::inventory::Disk;
 use nix_pixie_proto::pair::Side;
 use nix_pixie_proto::{ALPN_CTRL, ALPN_RESUME};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -728,8 +729,10 @@ async fn session(
 #[derive(Default)]
 struct Session {
     approved: Arc<AtomicBool>,
-    /// Checked (and linked) by `PrepareDisks`, for `RunDisko`.
-    prepared: Option<Vec<DiskAssignment>>,
+    /// The exact disk inventory sent at pairing, unchanged across resumes.
+    original_disks: Vec<Disk>,
+    /// Checked (and linked) by `PrepareDisks`, for one `RunDisko`.
+    prepared: Option<disko::DiskPlan>,
     /// Set by a successful `Finish`.
     shutdown: Option<Shutdown>,
     /// The key files disko read, until `Finish` or the session's end.
@@ -966,6 +969,7 @@ async fn serve_controller(
         let label = net::hostname();
         write_frame(stream, &TargetMsg::Hello { label }).await?;
         let inventory = inventory::collect(&disko::formatted(state)).await;
+        session.original_disks.clone_from(&inventory.disks);
         write_frame(stream, &TargetMsg::Inventory(Box::new(inventory))).await?;
     }
     loop {
@@ -1061,8 +1065,7 @@ async fn answer(
         ControllerMsg::AddBootEntry { esp } => add_boot_entry(&esp).await,
         ControllerMsg::PrepareStore { root } => prepare_store(&root),
         ControllerMsg::PrepareDisks { disks, labels } => {
-            session.prepared = None;
-            prepare_disks(state, disks, &labels, &mut session.prepared).await
+            prepare_disks(state, disks, labels, session).await
         }
         ControllerMsg::RunDisko { script, key_files } => {
             run_disko(state, stream, &script, &key_files, session).await?
@@ -1211,18 +1214,24 @@ async fn add_boot_entry(esp: &str) -> TargetMsg {
 async fn prepare_disks(
     state: &StateDir,
     disks: Vec<DiskAssignment>,
-    labels: &[String],
-    prepared: &mut Option<Vec<DiskAssignment>>,
+    labels: Vec<String>,
+    session: &mut Session,
 ) -> TargetMsg {
-    match disko::prepare(&disks, labels, &disko::formatted(state)).await {
+    session.prepared = None;
+    let plan = disko::DiskPlan {
+        disks,
+        labels: labels.into_iter().collect(),
+    };
+    match plan.prepare(state, &session.original_disks).await {
         Ok(()) => {
-            let names: Vec<String> = disks
+            let names: Vec<String> = plan
+                .disks
                 .iter()
                 .map(|d| format!("{} ({})", d.device, d.role))
                 .collect();
             info!(disks = ?names, "disks ready to format");
             screen::say(format!("About to format: {}", names.join(", ")));
-            *prepared = Some(disks);
+            session.prepared = Some(plan);
             TargetMsg::DisksReady
         }
         Err(reason) => {
@@ -1390,15 +1399,23 @@ async fn run_disko(
     key_files: &[KeyFile],
     session: &mut Session,
 ) -> Result<TargetMsg> {
-    let prepared = session.prepared.take();
-    let Some(disks) = prepared else {
+    let Some(plan) = session.prepared.take() else {
         return Ok(TargetMsg::DiskoFailed {
             error: "the disks were not prepared".to_string(),
         });
     };
     screen::say("Formatting...");
     Ok(
-        match disko::run(state, stream, script, &disks, key_files).await? {
+        match disko::run(
+            state,
+            stream,
+            script,
+            &plan,
+            &session.original_disks,
+            key_files,
+        )
+        .await?
+        {
             Ok(keys) => {
                 screen::say("Formatted and mounted.");
                 session.keys = keys;

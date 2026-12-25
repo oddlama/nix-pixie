@@ -161,7 +161,11 @@ pkgs.testers.runNixOSTest {
         old = target.succeed("cat /run/nix-pixie/code").strip()
         target.succeed("systemctl restart nix-pixie-agent")
         next_code(old)
-        target.succeed("grep -qx vdc /run/nix-pixie/formatted")
+        saved = json.loads(target.succeed("cat /run/nix-pixie/formatted"))
+        assert saved["boot_id"] == target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        disk = next(d for d in saved["disks"] if d["name"] == "vdc")
+        assert disk["diskseq"] == int(target.succeed("cat /sys/block/vdc/diskseq")), disk
+        assert "virtio-pixie-b" in disk["by_id"] and "/mnt" in disk["mounts"], disk
         assert mounted_from("/mnt") == "/dev/vdc2", mounted_from("/mnt")
         report = install("--machine web1 --yes --wipe")
         assert report["disks"][0]["disk"] == "vdc", report

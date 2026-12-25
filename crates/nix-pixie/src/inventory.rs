@@ -1,7 +1,7 @@
 //! Collects the target's hardware inventory (the agent runs as root on the
 //! installer). Parsing is kept apart from reading, so it can be tested.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -24,7 +24,7 @@ const MAX_COMPATIBLE: usize = 8;
 
 /// Everything about this machine. `formatted` are the disks nix-pixie
 /// formatted earlier during this boot.
-pub async fn collect(formatted: &BTreeSet<String>) -> Inventory {
+pub async fn collect(formatted: &[Disk]) -> Inventory {
     let disks = match disks(formatted).await {
         Ok(disks) => disks,
         Err(e) => {
@@ -216,7 +216,7 @@ pub fn with_addresses(mut nics: Vec<Nic>, addresses: &[(String, IpAddr)]) -> Vec
 }
 
 /// The machine's disks, from lsblk and `/dev/disk/by-id`.
-pub async fn disks(formatted: &BTreeSet<String>) -> Result<Vec<Disk>> {
+pub async fn disks(formatted: &[Disk]) -> Result<Vec<Disk>> {
     let output = tokio::process::Command::new("lsblk")
         .args([
             "--json",
@@ -232,10 +232,17 @@ pub async fn disks(formatted: &BTreeSet<String>) -> Result<Vec<Disk>> {
     anyhow::ensure!(output.status.success(), "lsblk failed: {}", output.status);
     let json: Value = serde_json::from_slice(&output.stdout).context("parsing lsblk output")?;
     let mut disks = parse_lsblk(&json, &by_id_links(Path::new("/dev/disk/by-id")));
-    for disk in &mut disks {
-        disk.formatted_this_boot = formatted.contains(&disk.name);
-    }
+    mark_formatted(&mut disks, formatted);
     Ok(disks)
+}
+
+/// The exception for mounted retries applies only to the exact disk,
+/// signatures and mounts observed after disko, not just its kernel name.
+pub fn mark_formatted(disks: &mut [Disk], formatted: &[Disk]) {
+    for disk in disks {
+        disk.formatted_this_boot = false;
+        disk.formatted_this_boot = disk.diskseq != 0 && formatted.contains(disk);
+    }
 }
 
 /// Kernel device name -> the valid `/dev/disk/by-id` names pointing at it.
