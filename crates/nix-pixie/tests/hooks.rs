@@ -191,6 +191,62 @@ async fn cancelling_a_running_hook_removes_its_private_directory() {
     assert_eq!(runner.report()[0]["ran"], true);
 }
 
+#[tokio::test]
+async fn pre_erase_checks_mounts_without_consuming_the_files() {
+    use nix_pixie::system::Mount;
+
+    let dir = private_ram_dir().unwrap();
+    let mut runner = runner(
+        dir.path(),
+        &[(
+            "seed",
+            Step::Build,
+            r#"mkdir -p "$PIXIE_OUT/files/var"
+               echo data > "$PIXIE_OUT/files/var/seed"
+               echo '{"/var/seed":{"user":1000,"group":100}}' > "$PIXIE_OUT/files.json""#,
+        )],
+    );
+    runner.after(Step::Build, None).await.unwrap();
+    let mounts = [Mount {
+        mount_point: "/var".into(),
+        source: None,
+        fs_type: "tmpfs".into(),
+        options: vec![],
+    }];
+    let error = runner
+        .check_pending(&mounts, "test")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/var/seed") && error.contains("nixosConfigurations.test"),
+        "{error}"
+    );
+    runner.check_pending(&[], "test").unwrap();
+    assert_eq!(runner.take_files()[0].path, "/var/seed");
+    runner.check_pending(&mounts, "test").unwrap();
+}
+
+#[tokio::test]
+async fn named_owners_must_wait_for_install_even_for_directories() {
+    let dir = private_ram_dir().unwrap();
+    for kind in ["user", "group"] {
+        let manifest = format!(r#"echo '{{"/srv":{{"{kind}":"web"}}}}' > "$PIXIE_OUT/files.json""#);
+        let mut early = runner(dir.path(), &[("data", Step::Approve, &manifest)]);
+        early.after(Step::Approve, None).await.unwrap();
+        let error = early.check_pending(&[], "test").unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("/srv names {kind}")) && error.contains("after `install`"),
+            "{error}"
+        );
+
+        let mut late = runner(dir.path(), &[("data", Step::Copy, &manifest)]);
+        assert!(late.after(Step::Copy, None).await.is_err());
+        let mut installed = runner(dir.path(), &[("data", Step::Install, &manifest)]);
+        installed.after(Step::Install, None).await.unwrap();
+        assert_eq!(installed.take_files()[0].path, "/srv");
+    }
+}
+
 #[test]
 fn collects_regular_files_with_their_modes() {
     use std::os::unix::fs::PermissionsExt;

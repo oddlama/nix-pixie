@@ -492,6 +492,11 @@ impl Runner {
                 bail!("hook {name} wrote a disk key for {path}, but another hook already did");
             }
         }
+        // These hooks run after the pre-erase check but still before the
+        // installed system has users and groups.
+        if matches!(step, Step::Format | Step::Copy) {
+            check_numeric_owners(&outputs.files)?;
+        }
         self.pending.extend(outputs.files);
         Ok(())
     }
@@ -504,6 +509,21 @@ impl Runner {
     /// The disk keys hooks wrote, by path on the target.
     pub fn take_disk_keys(&mut self) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
         std::mem::take(&mut self.disk_keys)
+    }
+
+    /// Checks the files waiting for `format` before asking to erase the
+    /// disks. Leaves them queued for placement once the root is mounted.
+    pub fn check_pending(
+        &self,
+        mounts: &[crate::system::Mount],
+        configuration: &str,
+    ) -> Result<()> {
+        crate::persist::check_files(
+            mounts,
+            self.pending.iter().map(|file| file.path.as_str()),
+            configuration,
+        )?;
+        check_numeric_owners(&self.pending)
     }
 
     /// The files hooks wrote that aren't in the installed system yet.
@@ -525,6 +545,22 @@ impl Runner {
             })
             .collect()
     }
+}
+
+/// Named accounts can't be looked up until `nixos-install` has run.
+fn check_numeric_owners(files: &[PlacedFile]) -> Result<()> {
+    for file in files {
+        for (kind, account) in [("user", &file.user), ("group", &file.group)] {
+            if let Some(Account::Name(name)) = account {
+                bail!(
+                    "files.json: {} names {kind} {name:?} before the installed system has users \
+                     and groups; use a numeric ID or write it in a hook after `install`",
+                    file.path
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a hook wrote into `$PIXIE_OUT`.
