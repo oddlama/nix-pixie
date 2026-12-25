@@ -116,32 +116,30 @@ pub async fn fetch_with(
         info!(path = %path.display(), "kept the facter report");
         Ok(Outcome::Kept)
     };
-    let mut existing = read_report(&path)?;
+    let existing = read_report(&path)?;
     if mode == Mode::Missing && existing.is_some() {
         return kept();
     }
     let (json, value) = request
         .await
         .with_context(|| format!("requesting the facter report for {report_path}"))?;
-    if mode != Mode::Write && existing.is_none() {
-        // Another device may have provided the shared report while facter ran.
-        existing = read_report(&path)?;
-    }
-    match (mode, existing) {
-        (Mode::Missing, Some(_)) => kept(),
-        (Mode::Compare, Some(existing)) => {
-            let known: Value = serde_json::from_slice(&existing)
-                .with_context(|| format!("{} is not JSON", path.display()))?;
-            let differences = compare(&known, &value, ignore);
-            info!(path = %path.display(), differences = differences.len(), "compared the facter report");
-            Ok(Outcome::Compared(differences))
+    if mode == Mode::Write {
+        metadata::write_into_repo(&root, &path, &json).await?;
+    } else if existing.is_some() || !metadata::create_in_repo(&root, &path, &json).await? {
+        // Another device may have supplied the first shared report while
+        // facter ran. Never replace the winner in missing or compare mode.
+        if mode == Mode::Missing {
+            return kept();
         }
-        (Mode::Write, _) | (_, None) => {
-            metadata::write_into_repo(&root, &path, &json).await?;
-            info!(path = %path.display(), "wrote facter report");
-            Ok(Outcome::Written)
-        }
+        let known = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let known: Value = serde_json::from_slice(&known)
+            .with_context(|| format!("{} is not JSON", path.display()))?;
+        let differences = compare(&known, &value, ignore);
+        info!(path = %path.display(), differences = differences.len(), "compared the facter report");
+        return Ok(Outcome::Compared(differences));
     }
+    info!(path = %path.display(), "wrote facter report");
+    Ok(Outcome::Written)
 }
 
 fn read_report(path: &Path) -> Result<Option<Vec<u8>>> {

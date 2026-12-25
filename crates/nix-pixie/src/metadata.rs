@@ -2,6 +2,7 @@
 //! `nix/lib.nix`), and where to write files back into the repository.
 
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -81,7 +82,7 @@ pub struct HostKey {
 pub enum HostKeyMode {
     /// The installed system makes its own on first boot.
     None,
-    /// The controller provides it (not implemented yet).
+    /// The controller provides it from a hook.
     Push,
     /// The target generates it during the install.
     Pull,
@@ -337,14 +338,44 @@ pub fn repo_path(root: &Path, relative: &str) -> Result<PathBuf> {
 /// Writes `contents` to `path` (creating directories) and `git add`s it, since
 /// flakes ignore untracked files. Never commits.
 pub async fn write_into_repo(root: &Path, path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    // Installs running side by side may write the same file.
-    let tmp = path.with_extension(format!("nix-pixie-tmp-{}", std::process::id()));
-    std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    publish(path, contents, |from, to| std::fs::rename(from, to))
+        .with_context(|| format!("writing {}", path.display()))?;
+    stage(root, path).await
+}
 
+/// Publish a shared baseline once. If another install won the race, the
+/// caller must compare against its file rather than replacing it.
+pub async fn create_in_repo(root: &Path, path: &Path, contents: &[u8]) -> Result<bool> {
+    match publish(path, contents, |from, to| std::fs::hard_link(from, to)) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+        Ok(()) => {
+            stage(root, path).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Only complete files become visible at their destination. Temporary files
+/// live next to it, so both operations are atomic on the same filesystem.
+fn publish(
+    path: &Path,
+    contents: &[u8],
+    commit: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_file_name(format!(".nix-pixie-{:016x}.tmp", rand::random::<u64>()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let written = file.write_all(contents);
+    drop(file);
+    let result = written.and_then(|()| commit(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+async fn stage(root: &Path, path: &Path) -> Result<()> {
     let in_git = tokio::process::Command::new("git")
         .arg("-C")
         .arg(root)

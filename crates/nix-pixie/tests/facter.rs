@@ -51,6 +51,24 @@ async fn shared_reports_are_written_once_and_compared_with_the_configured_exclus
 }
 
 #[tokio::test]
+async fn only_one_concurrent_install_can_publish_a_shared_baseline() {
+    use nix_pixie::metadata::create_in_repo;
+    let root = checkout();
+    let path = root.join("facter.json");
+    let (a, b) = tokio::join!(
+        create_in_repo(&root, &path, b"first"),
+        create_in_repo(&root, &path, b"other"),
+    );
+    let first = a.unwrap();
+    assert_ne!(first, b.unwrap());
+    assert_eq!(
+        fs::read(path).unwrap(),
+        if first { b"first" } else { b"other" }
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn missing_rechecks_after_the_target_replies() {
     let root = checkout();
     let path = "facter.json";
