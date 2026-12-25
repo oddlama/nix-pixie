@@ -34,6 +34,9 @@ use crate::net::{self, Stream, sanitise};
 pub const RECONNECT_WAIT: Duration = Duration::from_mins(10);
 /// The longest pause between two attempts to reconnect.
 const MAX_PAUSE: Duration = Duration::from_secs(10);
+/// Allow QUIC to notice a cut even just before the target's deadline:
+/// one keep-alive interval (5 s), the idle timeout (30 s) and some slack.
+const LOSS_GRACE: Duration = Duration::from_secs(45);
 
 /// The controller's side of a session, from pairing on. Requests take
 /// turns; a store stream may run alongside them. Dropping the link stops
@@ -189,8 +192,8 @@ impl Link {
         Ok(())
     }
 
-    /// Sends a request and waits up to `limit` for its reply. `what` is
-    /// what is waited for, for the error: "the target's host key".
+    /// Gives the target `limit` to reply, plus time to detect a lost
+    /// connection and resume. `what` names the reply for the error.
     pub async fn request(
         &self,
         message: &ControllerMsg,
@@ -224,6 +227,16 @@ impl Link {
         } else {
             MAX_TARGET_FRAME
         };
+        // One deadline for the whole attempt: cancelling a frame read or
+        // write at `limit` and starting it again would lose our place.
+        let grace = if state.resumable {
+            LOSS_GRACE
+        } else {
+            Duration::ZERO
+        };
+        // If the caller drops this future, the next request mustn't read
+        // the rest of this one's reply. Nobody else sees this while locked.
+        state.gone = Some("a request was interrupted before its reply arrived".into());
         let mut received = ExecBytes::default();
         let mut send = true;
         loop {
@@ -235,21 +248,15 @@ impl Link {
                 &mut output,
             );
             let result = match limit {
-                Some((limit, what)) => {
-                    if let Ok(result) = tokio::time::timeout(limit, attempt).await {
-                        result
-                    } else {
-                        // Its reply may still come, and would answer the
-                        // next request.
-                        state.gone = Some(format!("waiting for {what} took too long"));
-                        bail!("timed out waiting for {what}");
-                    }
-                }
+                Some((limit, what)) => tokio::time::timeout(limit.saturating_add(grace), attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("timed out waiting for {what}"))),
                 None => attempt.await,
             };
             match result {
                 Ok(reply) => {
                     state.answered += 1;
+                    state.gone = None;
                     // The program ran, so count its reply even if the hook
                     // can't use it. Never repeat it to recover output.
                     if let TargetMsg::ExecExited { bytes, .. } = &reply
@@ -269,10 +276,12 @@ impl Link {
                     send = self.shared.resume(&mut state, &e, true).await? == Missed::Request;
                 }
                 Err(e) => {
-                    return Err(match closed_by_target(&state.conn) {
+                    let error = match closed_by_target(&state.conn) {
                         Some(reason) => anyhow!("the target ended the session: {reason}"),
                         None => e,
-                    });
+                    };
+                    state.gone = Some(format!("{error:#}"));
+                    return Err(error);
                 }
             }
         }

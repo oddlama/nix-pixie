@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use iroh::endpoint::{Connection, VarInt};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
@@ -14,6 +15,7 @@ use nix_pixie_proto::ALPN_CTRL;
 use nix_pixie_proto::announce::Pairing;
 use nix_pixie_proto::ctrl::{ControllerMsg, ExecBytes, MAX_CONTROLLER_FRAME, TargetMsg};
 use nix_pixie_proto::frame::{read_frame, write_frame};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 async fn session() -> (Link, Endpoint, Connection, Stream) {
@@ -51,6 +53,66 @@ async fn session() -> (Link, Endpoint, Connection, Stream) {
 
 async fn request(stream: &mut Stream) -> ControllerMsg {
     read_frame(stream, MAX_CONTROLLER_FRAME).await.unwrap()
+}
+
+#[tokio::test]
+async fn short_requests_wait_for_transport_loss_without_restarting_a_frame() {
+    let (link, _target, _server, mut stream) = session().await;
+    let limit = Duration::from_millis(10);
+    let (reply, ()) = tokio::join!(
+        link.request(&ControllerMsg::RequestAddresses, limit, "addresses"),
+        async {
+            assert_eq!(request(&mut stream).await, ControllerMsg::RequestAddresses);
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &TargetMsg::Addresses {
+                    addrs: vec![],
+                    nics: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            let (header, body) = frame.split_at(4);
+            stream.write_all(header).await.unwrap();
+            tokio::time::sleep(limit * 3).await;
+            stream.write_all(body).await.unwrap();
+        },
+    );
+    assert!(matches!(reply.unwrap(), TargetMsg::Addresses { .. }));
+}
+
+#[tokio::test]
+async fn a_cancelled_request_cannot_answer_the_next_one() {
+    let (link, _target, _server, mut stream) = session().await;
+    let addresses = || {
+        link.request(
+            &ControllerMsg::RequestAddresses,
+            Duration::from_secs(1),
+            "addresses",
+        )
+    };
+    let seen = tokio::select! {
+        _ = addresses() => None,
+        seen = request(&mut stream) => Some(seen),
+    };
+    assert_eq!(seen, Some(ControllerMsg::RequestAddresses));
+    write_frame(
+        &mut stream,
+        &TargetMsg::Addresses {
+            addrs: vec![],
+            nics: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        addresses()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted")
+    );
 }
 
 fn program() -> Command {
