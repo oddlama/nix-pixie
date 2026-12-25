@@ -90,6 +90,21 @@ async fn unseen_or_changed_pins_are_never_overwritten() {
         .await
         .unwrap();
     let old = fs::read(&path).unwrap();
+    // Even valid pins must not be read or replaced through a linked parent.
+    let outside = private_dir().unwrap();
+    let linked = outside.path().join("disks.json");
+    fs::write(&linked, &old).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("machines/web2")).unwrap();
+    for (name, planned) in [("disks.json", &pinned), ("other.json", &empty)] {
+        let file = format!("machines/web2/{name}");
+        assert!(
+            publish_pins(root, &file, planned, &chosen("new"))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(linked).unwrap(), old);
+    assert!(!outside.path().join("other.json").exists());
     let error = publish_pins(root, file, &empty, &chosen("new"))
         .await
         .unwrap_err();

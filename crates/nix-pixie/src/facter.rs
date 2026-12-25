@@ -2,7 +2,8 @@
 //! and comparing one with the report a machine already has, for many
 //! devices of identical hardware that share it (`facter.mode = "compare"`).
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nix_pixie_proto::ctrl::{ControllerMsg, TargetMsg};
@@ -111,12 +112,11 @@ pub async fn fetch_with(
     let root = metadata::local_flake_dir(flake).with_context(|| {
         format!("{flake} is not a local checkout, so the report can't be written")
     })?;
-    let path = metadata::repo_path(&root, report_path)?;
+    let (path, existing) = read_report(&root, report_path)?;
     let kept = || {
         info!(path = %path.display(), "kept the facter report");
         Ok(Outcome::Kept)
     };
-    let existing = read_report(&path)?;
     if mode == Mode::Missing && existing.is_some() {
         return kept();
     }
@@ -131,7 +131,8 @@ pub async fn fetch_with(
         if mode == Mode::Missing {
             return kept();
         }
-        let known = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (_, known) = read_report(&root, report_path)?;
+        let known = known.with_context(|| format!("{} disappeared", path.display()))?;
         let known: Value = serde_json::from_slice(&known)
             .with_context(|| format!("{} is not JSON", path.display()))?;
         let differences = compare(&known, &value, ignore);
@@ -142,13 +143,15 @@ pub async fn fetch_with(
     Ok(Outcome::Written)
 }
 
-fn read_report(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        // A dangling symlink isn't a missing report we can replace, either.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading the facter report {}", path.display())),
-    }
+fn read_report(root: &Path, relative: &str) -> Result<(PathBuf, Option<Vec<u8>>)> {
+    let (path, file) = metadata::open_in_repo(root, relative)?;
+    let Some(mut file) = file else {
+        return Ok((path, None));
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("reading the facter report {}", path.display()))?;
+    Ok((path, Some(bytes)))
 }
 
 /// Where `new` differs from `known`, as JSON pointers, leaving out fields

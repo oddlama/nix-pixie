@@ -7,8 +7,8 @@
 //! the target format its disks and receive the system.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -360,7 +360,7 @@ async fn precheck_configuration(
     machine: &Machine,
     requested: &BTreeMap<String, String>,
 ) -> Result<()> {
-    if let Some(report) = missing_facter_report(&args.flake, machine, args.id.as_deref()) {
+    if let Some(report) = missing_facter_report(&args.flake, machine, args.id.as_deref())? {
         // A configuration that reads its facter report can't evaluate
         // before the first one arrives (after approval); check it then.
         info!(
@@ -799,14 +799,23 @@ async fn wait_until(next: Instant, enter: &mut bool, step: &ui::Running, checks:
 
 /// The machine's facter report path, if it wants one and the repository
 /// doesn't have it yet (a first install).
-fn missing_facter_report(flake: &str, machine: &Machine, id: Option<&str>) -> Option<String> {
-    let report = machine.facter.report_path.as_deref()?;
+fn missing_facter_report(
+    flake: &str,
+    machine: &Machine,
+    id: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(report) = machine.facter.report_path.as_deref() else {
+        return Ok(None);
+    };
     // Without the id yet, it can't be told: as if it were missing.
     let Ok(report) = metadata::with_id(report, id, "facter.reportPath") else {
-        return Some(report.to_string());
+        return Ok(Some(report.to_string()));
     };
-    let root = metadata::local_flake_dir(flake)?;
-    (!root.join(&report).exists()).then_some(report)
+    let Some(root) = metadata::local_flake_dir(flake) else {
+        return Ok(None);
+    };
+    let (_, existing) = metadata::open_in_repo(&root, &report)?;
+    Ok(existing.is_none().then_some(report))
 }
 
 /// Everything after pairing: first deciding and building, which touches
@@ -1953,36 +1962,22 @@ pub async fn publish_pins(
     planned: &Disko,
     choices: &[Choice],
 ) -> Result<()> {
-    let path = metadata::repo_path(root, file)?;
+    let (path, existing) = metadata::open_in_repo(root, file)?;
     let json = plan::pins_json(choices)?;
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::ensure!(
-                metadata::create_in_repo(root, &path, &json).await?,
-                "{file} appeared during disk selection; review the pins and start over"
-            );
-            return Ok(());
-        }
-        Err(e) => return Err(e).with_context(|| format!("checking the disk pins in {file}")),
-        Ok(meta) => anyhow::ensure!(meta.is_file(), "{file} is not a regular disk pin file"),
-    }
-    let lock = std::fs::File::open(&path).with_context(|| format!("opening {file}"))?;
+    let Some(mut lock) = existing else {
+        anyhow::ensure!(
+            metadata::create_in_repo(root, &path, &json).await?,
+            "{file} appeared during disk selection; review the pins and start over"
+        );
+        return Ok(());
+    };
     lock.try_lock()
         .with_context(|| format!("locking {file} to update the disk pins"))?;
-    // An earlier writer may already have published a new inode.
-    let held = lock
-        .metadata()
-        .with_context(|| format!("checking the locked {file}"))?;
-    let current = path
-        .symlink_metadata()
-        .with_context(|| format!("checking {file}"))?;
-    anyhow::ensure!(
-        held.dev() == current.dev() && held.ino() == current.ino(),
-        "{file} changed while locking it; review the pins and start over"
-    );
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {file}"))?;
+    let mut bytes = Vec::new();
+    lock.read_to_end(&mut bytes)
+        .with_context(|| format!("reading {file}"))?;
     plan::check_pin_file(planned, file, &bytes)?;
-    metadata::write_into_repo(root, &path, &json).await
+    metadata::update_locked(root, &path, &json, &lock).await
 }
 
 /// Shows what gets erased and asks, unless the flags already answered.

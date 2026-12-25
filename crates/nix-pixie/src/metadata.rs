@@ -2,11 +2,15 @@
 //! `nix/lib.nix`), and where to write files back into the repository.
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nix_pixie_proto::inventory::{Firmware, Inventory};
+use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
 use serde::Deserialize;
 use tracing::{debug, info};
 
@@ -321,64 +325,209 @@ pub fn local_flake_dir(flake: &str) -> Option<PathBuf> {
         return None;
     }
     let dir = std::fs::canonicalize(path).ok()?;
-    dir.join("flake.nix").is_file().then_some(dir)
+    regular_at(fs::CWD, &dir.join("flake.nix")).ok()??;
+    Some(dir)
 }
 
-/// `relative` inside `root`, refusing anything that could escape it. The
-/// path comes from the user's flake, so this is a second line of defence
-/// behind the option type's check.
+fn check_relative(relative: &Path) -> Result<()> {
+    let plain = relative.to_str().is_some_and(|s| {
+        !s.contains('\0') && s.split('/').all(|c| !matches!(c, "" | "." | ".." | ".git"))
+    });
+    ensure!(
+        plain,
+        "`{}` is not a plain path inside the repository",
+        relative.display()
+    );
+    Ok(())
+}
+
+/// Pin a regular file without opening a device or blocking on a FIFO. Only
+/// absence (including a missing parent) is optional, never a dangling link.
+fn regular_at(dir: impl AsFd, path: &Path) -> Result<Option<File>> {
+    let fd = match fs::openat2(
+        dir,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => bail!("refusing a symlink in {}", path.display()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        fd.metadata()?.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(Some(fd))
+}
+
+fn proc_fd(fd: &impl AsRawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+fn lookup(root: &Path, relative: &str) -> Result<(PathBuf, Option<File>)> {
+    check_relative(Path::new(relative))?;
+    let path = root.join(relative);
+    let file = regular_at(fs::CWD, &path).with_context(|| format!("reading {}", path.display()))?;
+    Ok((path, file))
+}
+
+/// Check the configured name, including any existing components. This is
+/// not authority to open the path later: publication resolves it afresh.
 pub fn repo_path(root: &Path, relative: &str) -> Result<PathBuf> {
-    let rel = Path::new(relative);
-    if relative.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-        bail!("`{relative}` is not a plain path inside the repository");
-    }
-    Ok(root.join(rel))
+    Ok(lookup(root, relative)?.0)
+}
+
+/// Reopen the checked inode for reading, not the (possibly changed) path.
+pub(crate) fn open_in_repo(root: &Path, relative: &str) -> Result<(PathBuf, Option<File>)> {
+    let (path, file) = lookup(root, relative)?;
+    let opened = file
+        .map(|fd| File::open(proc_fd(&fd)))
+        .transpose()
+        .with_context(|| format!("opening {}", path.display()))?;
+    Ok((path, opened))
+}
+
+/// Which existing file, if any, the publisher may replace.
+#[derive(Clone, Copy)]
+enum Publication<'a> {
+    Create,
+    Replace,
+    Locked(&'a File),
 }
 
 /// Writes `contents` to `path` (creating directories) and `git add`s it, since
 /// flakes ignore untracked files. Never commits.
 pub async fn write_into_repo(root: &Path, path: &Path, contents: &[u8]) -> Result<()> {
-    publish(path, contents, |from, to| std::fs::rename(from, to))
-        .with_context(|| format!("writing {}", path.display()))?;
-    stage(root, path).await
+    publish(root, path, contents, Publication::Replace).await?;
+    Ok(())
+}
+
+/// Only replace the inode whose contents the caller checked under lock.
+pub(crate) async fn update_locked(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    lock: &File,
+) -> Result<()> {
+    publish(root, path, contents, Publication::Locked(lock)).await?;
+    Ok(())
 }
 
 /// Publish a shared baseline once. If another install won the race, the
 /// caller must compare against its file rather than replacing it.
 pub async fn create_in_repo(root: &Path, path: &Path, contents: &[u8]) -> Result<bool> {
-    match publish(path, contents, |from, to| std::fs::hard_link(from, to)) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
-        Ok(()) => {
-            stage(root, path).await?;
-            Ok(true)
-        }
-    }
+    publish(root, path, contents, Publication::Create).await
 }
 
-/// Only complete files become visible at their destination. Temporary files
-/// live next to it, so both operations are atomic on the same filesystem.
-fn publish(
-    path: &Path,
-    contents: &[u8],
-    commit: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+async fn publish(root: &Path, path: &Path, contents: &[u8], how: Publication<'_>) -> Result<bool> {
+    let relative = path
+        .strip_prefix(root)
+        .with_context(|| format!("{} is outside {}", path.display(), root.display()))?;
+    check_relative(relative)?;
+    let root = fs::openat2(
+        fs::CWD,
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .with_context(|| format!("opening checkout {}", root.display()))?;
+    let published = publish_at(&root, relative, contents, how)
+        .with_context(|| format!("writing {}", path.display()))?;
+    if published {
+        stage(&root, relative).await?;
     }
-    let tmp = path.with_file_name(format!(".nix-pixie-{:016x}.tmp", rand::random::<u64>()));
-    let mut file = std::fs::File::create_new(&tmp)?;
-    let written = file.write_all(contents);
-    drop(file);
-    let result = written.and_then(|()| commit(&tmp, path));
-    let _ = std::fs::remove_file(&tmp);
+    // A competing creator only counts as a winner if it left a regular file.
+    regular_at(&root, relative)?
+        .with_context(|| format!("{} disappeared during publication", path.display()))?;
+    Ok(published)
+}
+
+/// Walk one component at a time. Even a competing mkdir must pass the
+/// same no-follow open before we can use it for the next component.
+fn parent_dir(root: &OwnedFd, parent: &Path, create: bool) -> Result<OwnedFd> {
+    let mut dir = root.try_clone()?;
+    for component in parent {
+        let open = || {
+            fs::openat(
+                &dir,
+                component,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        dir = match open() {
+            Err(Errno::NOENT) if create => {
+                match fs::mkdirat(&dir, component, Mode::from_raw_mode(0o777)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                open()?
+            }
+            result => result?,
+        };
+    }
+    Ok(dir)
+}
+
+/// The temporary file, atomic link/rename and cleanup all use the same
+/// directory descriptor, never re-traversing a possibly swapped parent.
+fn publish_at(root: &OwnedFd, path: &Path, contents: &[u8], how: Publication<'_>) -> Result<bool> {
+    let parent = path.parent().context("missing repository parent")?;
+    let name = Path::new(path.file_name().context("missing repository file name")?);
+    let dir = parent_dir(root, parent, !matches!(how, Publication::Locked(_)))?;
+    let tmp = format!(".nix-pixie-{:016x}.tmp", rand::random::<u64>());
+    let mut file = File::from(fs::openat(
+        &dir,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o666),
+    )?);
+    let result = (|| {
+        file.write_all(contents)?;
+        // Check from the root as well: the parent may have moved during the write.
+        check_same(root, &parent.join(&tmp), &file)?;
+        if matches!(how, Publication::Create) {
+            return match fs::linkat(&dir, &tmp, &dir, name, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(Errno::EXIST) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if let Publication::Locked(lock) = how {
+            check_same(&dir, name, lock)?;
+        } else {
+            regular_at(&dir, name)?;
+        }
+        fs::renameat(&dir, &tmp, &dir, name)?;
+        Ok(true)
+    })();
+    if result.is_err() || matches!(how, Publication::Create) {
+        let _ = fs::unlinkat(&dir, &tmp, AtFlags::empty());
+    }
     result
 }
 
-async fn stage(root: &Path, path: &Path) -> Result<()> {
+fn check_same(dir: &OwnedFd, path: &Path, file: &File) -> Result<()> {
+    let current =
+        regular_at(dir, path)?.with_context(|| format!("{} disappeared", path.display()))?;
+    let held = fs::fstat(file)?;
+    let now = fs::fstat(current)?;
+    ensure!(
+        held.st_dev == now.st_dev && held.st_ino == now.st_ino,
+        "{} was replaced; review it and start over",
+        path.display()
+    );
+    Ok(())
+}
+
+async fn stage(root: &OwnedFd, path: &Path) -> Result<()> {
     let in_git = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+        .current_dir(proc_fd(root))
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .await
@@ -392,15 +541,16 @@ async fn stage(root: &Path, path: &Path) -> Result<()> {
 
 /// `git add path`, waiting for another `git` (another install running side
 /// by side) that holds the index's lock, for up to 30 s.
-async fn git_add(root: &Path, path: &Path) -> Result<()> {
+async fn git_add(root: &OwnedFd, path: &Path) -> Result<()> {
     let mut pause = std::time::Duration::from_millis(50);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
+        // Git takes a path, not an fd. Check it again after every wait.
+        regular_at(root, path)?
+            .with_context(|| format!("{} disappeared before git add", path.display()))?;
         let added = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .arg("add")
-            .arg("--")
+            .current_dir(proc_fd(root))
+            .args(["--literal-pathspecs", "add", "--"])
             .arg(path)
             .output()
             .await

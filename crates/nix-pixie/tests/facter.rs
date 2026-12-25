@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests fail by panicking")]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use nix_pixie::facter::{Mode, Outcome, fetch_with};
@@ -84,13 +85,60 @@ async fn missing_rechecks_after_the_target_replies() {
 }
 
 #[tokio::test]
+async fn a_link_substituted_during_the_request_is_not_a_baseline() {
+    let outside = nix_pixie::state::private_dir().unwrap();
+    let original = outside.path().join("report");
+    fs::write(&original, b"{}").unwrap();
+    for mode in [Mode::Write, Mode::Compare, Mode::Missing] {
+        for replace_parent in [true, false] {
+            let root = checkout();
+            let dir = root.join("machines");
+            let path = dir.join("report");
+            fs::create_dir(&dir).unwrap();
+            if mode != Mode::Missing {
+                fs::write(&path, "{}").unwrap();
+            }
+            let result = fetch_with(
+                root.to_str().unwrap(),
+                "machines/report",
+                mode,
+                &[],
+                async {
+                    fs::remove_dir_all(&dir)?;
+                    if replace_parent {
+                        symlink(outside.path(), &dir)?;
+                    } else {
+                        fs::create_dir(&dir)?;
+                        symlink(&original, &path)?;
+                    }
+                    report(&json!({"other": true})).await
+                },
+            )
+            .await;
+            assert!(result.is_err(), "{mode:?}: {result:?}");
+            assert!(if replace_parent { &dir } else { &path }.is_symlink());
+            assert_eq!(fs::read(&original).unwrap(), b"{}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn unresolved_ids_and_read_errors_never_turn_into_writes() {
     let root = checkout();
     let flake = root.to_str().unwrap();
     fs::create_dir(root.join("directory")).unwrap();
-    std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+    symlink("missing", root.join("dangling")).unwrap();
+    symlink("flake.nix", root.join("linked")).unwrap();
+    symlink("directory", root.join("parent")).unwrap();
     for mode in [Mode::Write, Mode::Compare, Mode::Missing] {
-        for path in ["directory", "dangling", "devices/{id}/facter.json"] {
+        for path in [
+            "directory",
+            "dangling",
+            "linked",
+            "parent/report",
+            "devices/{id}/facter.json",
+        ] {
             let error = fetch_with(flake, path, mode, &[], async {
                 panic!("bad paths must fail before asking the target")
             })
