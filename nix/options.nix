@@ -27,8 +27,9 @@ let
           What the controller runs: a package of the flake with the `pixie`
           output (a name or attribute path, e.g. `rekey`), or any installable
           with a `#`. Its main program runs, as with `nix run`. It is
-          evaluated and built once, before pairing, so a broken hook doesn't
-          cost the pairing code and a hook can't change what others run.
+          evaluated and built once, before pairing with `--machine` or as
+          soon as a machine is matched otherwise. A hook can't change what
+          the others run.
 
           It runs in the repository, with the operator's terminal;
           `$PIXIE_CONTEXT` names a
@@ -166,8 +167,8 @@ let
             default = [ ];
             description = ''
               MAC addresses that pre-select this machine for a target.
-              A hint only: MAC addresses can be spoofed, so the operator
-              still approves every target.
+              A hint only: MAC addresses can be spoofed. Review the target
+              before approval, or use `--yes` only with a trusted workflow.
             '';
           };
           dmiSerial = mkOption {
@@ -193,12 +194,15 @@ let
             Pinned mode: where the controller records the disks chosen for
             this machine, relative to the flake root, as
             `{ "<disko disk name>": "/dev/disk/by-id/…" }`. Read it in the
-            disko config with `nix-pixie.lib.pinnedDisk`.
+            disko config with `nix-pixie.lib.pinnedDisk`. An existing pin
+            must be present on the target unless you explicitly select a
+            replacement with `--disk ROLE=DISK`.
 
             `null`: the controller installs onto the devices the disko config
             names. Devices of the form `/dev/disk/by-pixie/<role>` are chosen
             per install (agnostic mode, one configuration for many machines);
-            other paths must exist on the target.
+            fixed devices must be `/dev/disk/by-id/…` or `/dev/<kernel-name>`
+            paths that exist on the target.
           '';
         };
 
@@ -303,7 +307,8 @@ let
             install; only if it is `missing` from the repository, so devices
             of identical hardware share one; or `compare`: run nixos-facter,
             write nothing, and report where this device's hardware differs
-            (written if there is none yet).
+            (written if there is none yet). `controller pair --flake` follows
+            this policy too, unless the path needs an `{id}`.
           '';
         };
 
@@ -326,10 +331,11 @@ let
           default = "ssh";
           description = ''
             How the controller checks that the installed system came up: by
-            asking its SSH server for the host key; by the hooks after
+            asking its SSH server for the ed25519 host key; by the hooks after
             `boot`, which wait for it their own way (a status line on a
             serial port, say) and may report the host key they saw in
-            `$PIXIE_OUT/seen-host-key`; or not at all.
+            `$PIXIE_OUT/seen-host-key`; or not at all. The `hooks` check
+            requires at least one such hook and honours `--boot-timeout`.
           '';
         };
 
