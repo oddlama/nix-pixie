@@ -578,7 +578,7 @@ async fn accept_pairing(
     loop {
         requests.idle.store(true, Ordering::Relaxed);
         let incoming = tokio::select! {
-            incoming = listener.accept(requests.idle) => incoming.context("endpoint closed")?,
+            incoming = listener.accept(requests.idle) => incoming,
             Some(change) = requests.changes.recv() => {
                 // Its asker gave up waiting.
                 if change.answer.is_closed() {
@@ -835,10 +835,7 @@ async fn accept_resumes(
     loop {
         let incoming = tokio::select! {
             () = returns.closed() => return,
-            incoming = listener.accept(waiting) => match incoming {
-                Some(incoming) => incoming,
-                None => return,
-            },
+            incoming = listener.accept(waiting) => incoming,
         };
         let returns = returns.clone();
         tokio::spawn(async move {

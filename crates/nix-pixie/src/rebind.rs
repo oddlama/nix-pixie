@@ -44,6 +44,7 @@ pub fn vacant(addr: SocketAddr) -> bool {
 /// relay, or shut down a working address family to repair the other one.
 pub struct Listener {
     primary: Endpoint,
+    sockets: Vec<SocketAddr>,
     v4: Option<Endpoint>,
     v6: Option<Endpoint>,
     check: Interval,
@@ -56,6 +57,7 @@ impl Listener {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Self {
             primary: primary.clone(),
+            sockets: primary.bound_sockets(),
             v4: None,
             v6: None,
             check,
@@ -64,12 +66,15 @@ impl Listener {
 
     /// Accept either a pairing or a resume, under the same authorization
     /// checks as on the primary. Probe only while waiting for a controller.
-    pub async fn accept(&mut self, waiting: &AtomicBool) -> Option<Incoming> {
+    pub async fn accept(&mut self, waiting: &AtomicBool) -> Incoming {
         loop {
+            // With no relay, losing both IP sockets can also terminate
+            // the QUIC driver. None disables just that listener until the
+            // next tick; the session and its resume queue must stay alive.
             tokio::select! {
-                incoming = self.primary.accept() => return incoming,
-                Some(incoming) = incoming(self.v4.as_ref()) => return Some(incoming),
-                Some(incoming) = incoming(self.v6.as_ref()) => return Some(incoming),
+                Some(conn) = self.primary.accept() => return conn,
+                Some(conn) = incoming(self.v4.as_ref()) => return conn,
+                Some(conn) = incoming(self.v6.as_ref()) => return conn,
                 _ = self.check.tick() => {
                     if waiting.load(Ordering::Relaxed) {
                         Box::pin(self.repair()).await;
@@ -80,12 +85,7 @@ impl Listener {
     }
 
     async fn repair(&mut self) {
-        for addr in self
-            .primary
-            .bound_sockets()
-            .into_iter()
-            .filter(|a| vacant(*a))
-        {
+        for addr in self.sockets.iter().copied().filter(|a| vacant(*a)) {
             let slot = if addr.is_ipv4() {
                 &mut self.v4
             } else {
