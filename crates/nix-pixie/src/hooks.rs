@@ -333,7 +333,7 @@ pub async fn resolve(
     let mut command = nix::command();
     command
         .args(["build", "--out-link"])
-        .arg(roots.link())
+        .arg(roots.hooks_link())
         .args(builds)
         .kill_on_drop(true);
     let built = nixlog::run(command)

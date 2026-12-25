@@ -212,10 +212,12 @@ async fn copy(
 ) -> Result<Copied> {
     // Private: the target's daemon runs as root and trusts whoever connects.
     let dir = private_dir()?;
-    let socket = dir.join("store.sock");
+    let socket = dir.path().join("store.sock");
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("listening on {}", socket.display()))?;
-    let forwarder = tokio::spawn(forward(listener, conn.clone(), request.clone()));
+    // A cancelled copy must also stop accepting new store connections.
+    let mut forwarder = JoinSet::new();
+    forwarder.spawn(forward(listener, conn.clone(), request.clone()));
 
     info!(?request, ?paths, "pushing");
     let started = Instant::now();
@@ -226,10 +228,8 @@ async fn copy(
         .args(["copy", "--no-check-sigs", "--to"])
         .arg(format!("unix://{}", socket.display()))
         .args(paths);
-    let output = nixlog::run(command).await.context("running `nix copy`");
-    forwarder.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-    let output = output?;
+    let output = nixlog::run(command).await.context("running `nix copy`")?;
+    forwarder.shutdown().await;
     if !output.status.success() {
         bail!("`nix copy` to the target failed ({})", output.status);
     }

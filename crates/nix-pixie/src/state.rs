@@ -46,34 +46,36 @@ impl StateDir {
 }
 
 /// A fresh 0700 directory under `$XDG_RUNTIME_DIR` (else the temporary
-/// directory), for things no other local user may reach: the store socket,
-/// hooks' context and outputs. The caller removes it.
-pub fn private_dir() -> Result<PathBuf> {
+/// directory), for the store socket and temporary Nix roots.
+pub fn private_dir() -> Result<PrivateDir> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let suffix: u64 = rand::random();
-    let dir = base.join(format!("nix-pixie-{}-{suffix:016x}", std::process::id()));
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
+    PrivateDir::create(&base)
 }
 
-/// Private scratch space that removes its contents even if the task using
-/// it is cancelled.
+/// Private scratch space removed on drop, including during cancellation.
 #[derive(Debug)]
-pub struct PrivateRamDir(PathBuf);
+pub struct PrivateDir(PathBuf);
 
-impl PrivateRamDir {
+impl PrivateDir {
+    fn create(base: &Path) -> Result<Self> {
+        let suffix: u64 = rand::random();
+        let dir = base.join(format!("nix-pixie-{}-{suffix:016x}", std::process::id()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
 }
 
-impl Drop for PrivateRamDir {
+impl Drop for PrivateDir {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -86,7 +88,7 @@ impl Drop for PrivateRamDir {
 /// Like [`private_dir`], but in RAM, for what may be secrets, such as a
 /// hook's outputs: in `$XDG_RUNTIME_DIR`, `/run/user/<uid>` or `/dev/shm`,
 /// whichever is on tmpfs first. Removed on drop.
-pub fn private_ram_dir() -> Result<PrivateRamDir> {
+pub fn private_ram_dir() -> Result<PrivateDir> {
     let mountinfo =
         std::fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
     let uid = rustix::process::getuid().as_raw();
@@ -106,13 +108,7 @@ pub fn private_ram_dir() -> Result<PrivateRamDir> {
                  $XDG_RUNTIME_DIR, /run/user/{uid} and /dev/shm is on tmpfs"
             )
         })?;
-    let suffix: u64 = rand::random();
-    let dir = base.join(format!("nix-pixie-{}-{suffix:016x}", std::process::id()));
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
-    Ok(PrivateRamDir(dir))
+    PrivateDir::create(&base)
 }
 
 /// Whether `path` is on a filesystem in RAM, by `mountinfo`.
