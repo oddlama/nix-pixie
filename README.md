@@ -85,6 +85,11 @@ few things about your machines, which you expose as a `pixie` output.
    ```
 5. Optionally, set up hooks to automate the rest of your flow, see [Hooks](#hooks).
 
+**Update the controller and installer together.** Protocol 3 adds disk
+identities and checks for lost command output. An older image can't pair with
+this controller. For reproducible deployments use the same release tag for
+both, including when you run the controller with `nix run`.
+
 There is no binary cache yet, so the first `nix build` and `nix run` compile
 nix-pixie, which takes a few minutes. `nix flake check` will warn you about the
 unknown output `pixie`, which is harmless.
@@ -204,13 +209,15 @@ between are:
 2. **Approval.** The target sends its inventory and you decide whether that is
    the machine you meant. Up to here it has received nothing from you.
 3. **Preparation.** The disks are chosen, the host key is generated, your hooks
-   run and the system is built. All of this can fail without consequences.
-4. **Erasing.** You see exactly which disks get erased, and what is on them,
-   and confirm with a `y`.
+   run and the system is built. nix-pixie hasn't formatted anything yet, but
+   repository writes, `git add` and hook side effects are **not rolled back**
+   if the install fails or you decline. Start with a clean checkout.
+4. **Erasing.** Review the selected disks and detected signatures, and confirm
+   with a `y`. The target checks the disks again before running disko.
 5. **Installing.** disko formats, the system is copied into the new `/nix/store`
    and `nixos-install` sets up the boot loader.
 6. **First boot.** The target reboots. If your configuration runs an SSH
-   server, the controller asks it for its host key every 30 seconds
+   server, the default check asks it for its ed25519 host key every 30 seconds
    (`--boot-check-interval`), or right away when you press Enter, and checks
    that it is the right one.
 
@@ -227,16 +234,17 @@ between are:
   and Nix prints its own output, which is what you want in a log file or CI.
   `NO_COLOR` turns off colours, and `RUST_LOG=nix_pixie=debug` shows more of
   what happens.
-- **Interruptions:** if the network goes away in the middle, say a cable comes
-  loose or the laptop goes to sleep, both sides notice within 30 seconds. The
-  controller then keeps trying to reach the target for 10 minutes, and the
-  target waits as long. Once they are back in touch, the install goes on where
-  it was: whatever the target was doing has finished meanwhile, and a copy that
-  was cut off starts over, skipping what already arrived. If you stop the
-  controller with Ctrl-C, the target shows a new code right away.
-- **Just looking:** `nix-pixie controller pair --code …` only pairs and prints
-  the inventory, which is handy to see what a machine has before you write its
-  configuration.
+- **Interruptions:** after approval, a lost connection normally triggers a
+  reconnect after about 30 seconds. The controller tries for up to 10 minutes.
+  The target finishes its current operation; interrupted copies restart,
+  skipping what already arrived. A `target exec` whose output was lost fails
+  explicitly, even if the program itself succeeded. Check its side effects
+  before rerunning a hook. Stopping the controller ends the session rather
+  than saving it for another controller process.
+- **Just looking:** `nix-pixie controller pair --code …` prints the inventory
+  without installing. Approval also synchronizes the target's clock. With
+  `--flake`, a selected machine's facter policy applies, including writing a
+  missing report. Pairing has no device ID for `{id}` paths.
 
 ### Finding the target
 
@@ -304,7 +312,7 @@ is, in one of three ways:
 
 | `device` | Mode | What happens |
 | --- | --- | --- |
-| `"/dev/disk/by-id/nvme-…"`, or any other path | fixed | The disk must exist on the target. Simple, but you need to know its id before the first install. |
+| `"/dev/disk/by-id/nvme-…"` or `"/dev/<kernel-name>"` | fixed | The disk must exist on the target. Prefer a stable by-id path. |
 | `nix-pixie.lib.pinnedDisk ./disks.json "main"` | pinned | You pick the disk during the first install, and nix-pixie writes its `/dev/disk/by-id/…` path into `disks.json` for you. Later installs use that disk. |
 | `"/dev/disk/by-pixie/main"` | agnostic | You pick a disk on every install and nothing is recorded, so one configuration can install many machines. |
 
@@ -351,10 +359,21 @@ partition labels disko gave it (so the disk needs a GPT). nix-pixie refuses an
 agnostic configuration without the module before it erases anything. Fixed
 and pinned disks don't need the module.
 
-If exactly one disk is free for the last open role, it is taken. Otherwise
+A recorded disk that is missing is **never** replaced automatically, not even
+with `--yes --wipe`. To replace one deliberately, name the replacement with
+`--disk main=…`. For an unassigned role, if exactly one disk is free for the
+last open role, it is taken. Otherwise
 nix-pixie asks, or you pass `--disk main=nvme0n1` (a kernel name, a
 `/dev/disk/by-id` name or a serial number). Disks that are in use, like the
-installer's own USB stick, are never offered.
+installer's own USB stick, aren't offered. The exception is an exact match for
+a disk and mounts left by a successful disko run during this installer boot.
+After a partially failed disko run, unmount the leftovers or reboot the installer.
+
+The agent needs Linux disk sequence numbers and an `lsblk` that reports
+`DISK-SEQ` (included in the installer). It compares the paired disk identity,
+size, partitions, filesystem signatures and mounts again just before formatting.
+**Empty means no recognised layout or signatures**, not that every byte is zero.
+Don't rely on this check to protect raw data. Don't hot-swap media during an install.
 
 nix-pixie only ever writes data files you declared (`disks.json`, the host key,
 a facter report) to your repository and runs `git add` on them. It never
@@ -498,8 +517,10 @@ attached, so it can ask for a YubiKey touch.
   (from `install` on). Its output and exit code come back to your hook, as if
   it ran locally. `--stdin` passes your hook's stdin on, e.g. a key.
 
-`$PIXIE_OUT` is in RAM (`$XDG_RUNTIME_DIR`, `/run/user/<uid>` or `/dev/shm`), so
-what a hook writes there never touches a disk.
+`$PIXIE_OUT` is a private directory on tmpfs or ramfs (`$XDG_RUNTIME_DIR`,
+`/run/user/<uid>` or `/dev/shm`), cleaned up after each attempt. If you need
+to prevent secrets from reaching persistent storage, use encrypted swap or
+no swap on machines handling them: tmpfs can be swapped out.
 
 Programs on the target must be files in the Nix store, like
 `${pkgs.sbctl}/bin/sbctl`, built for the target: for a device of another
@@ -527,9 +548,9 @@ pairing), so a hook can't change what the others do.
 When a hook fails, say after a mistyped YubiKey PIN, you are asked whether to
 run it again, with a fresh `$PIXIE_OUT`. The same goes for evaluating and
 building your configuration, so you can fix a typo or a missing `git add` in
-another terminal without pairing again. Only a fix that changes what the
-install was planned for (the disks, the boot loader, the platform or the SSH
-server) needs a fresh start. Without a terminal, the first failure aborts the
+another terminal without pairing again. Every build, including the first one after hooks, must still match the
+planned disks, mounts, boot loader, platform and SSH server. If any change,
+restore the settings or restart the installation. Without a terminal, the first failure aborts the
 install.
 
 ### Encrypted disks
@@ -751,7 +772,9 @@ discovery. For programs that drive the controller:
   device boots with when its installer can't see the firmware.
 - **`bootCheck = "hooks"`** leaves the check after the reboot to your hooks
   after `boot`, for devices that report on a serial port rather than over
-  SSH; a hook can hand over the host key it saw in `$PIXIE_OUT/seen-host-key`.
+  SSH. At least one hook must run after `boot`; together they have
+  `--boot-timeout` seconds. A hook can hand over the host key it saw in
+  `$PIXIE_OUT/seen-host-key`.
 
 Closures travel compressed (zstd) through relays and over the internet, but
 not over a cable or the LAN, where the target's CPU tends to be slower than the
@@ -802,8 +825,8 @@ Protected:
 - **A machine pretending to be your target** fails the pairing since it doesn't know the code, and the controller gives up after three of them
 - **The relay** learns who talks to whom and how much, but none of the content. It can't pair with anything either.
 - **Your own machine** opens no ports, and the target can't read your nix store, it only receives what you push
-- **The wrong disk** is hard to hit: everything is built first, you confirm the exact disks and what is on them, scripts need `--wipe` for disks with data, disks in use are never offered and the target checks again right before formatting
-- **Disk keys** never touch a nix store or a log, exist only in RAM on the target and are deleted as soon as the disks are formatted
+- **Disk approval** covers the evaluated devices and detected layout. Scripts need `--wipe` for recognised data. See [Disks](#disks) for limitations.
+- **Disk keys** are sent separately from the store closure and written to tmpfs or ramfs on the target. They remain available to hooks until `finish` or session teardown, when the agent overwrites and removes them.
 - **The first SSH connection** to the new machine is no leap of faith with a pulled or pushed host key, since it was fixed before the build and is checked after the boot
 
 Not protected:
