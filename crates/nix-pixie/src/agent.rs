@@ -763,6 +763,8 @@ struct Session {
     original_disks: Vec<Disk>,
     /// Checked (and linked) by `PrepareDisks`, for one `RunDisko`.
     prepared: Option<disko::DiskPlan>,
+    /// A successful `RunDisko`'s disks, for rechecking before `Install`.
+    formatted: Option<disko::DiskPlan>,
     /// Set by a successful `Finish`.
     shutdown: Option<Shutdown>,
     /// The key files disko read, until `Finish` or the session's end.
@@ -1121,7 +1123,17 @@ async fn answer(
             root,
             system,
             host_key_path,
-        } => install(state, stream, &root, &system, host_key_path.as_deref()).await?,
+        } => {
+            install(
+                state,
+                stream,
+                &root,
+                &system,
+                host_key_path.as_deref(),
+                session,
+            )
+            .await?
+        }
         ControllerMsg::PlaceFiles { root, files } => match nixos::place_files(&root, &files) {
             Ok(()) => TargetMsg::FilesPlaced,
             Err(reason) => {
@@ -1253,6 +1265,7 @@ async fn prepare_disks(
     session: &mut Session,
 ) -> TargetMsg {
     session.prepared = None;
+    session.formatted = None;
     let plan = disko::DiskPlan {
         disks,
         labels: labels.into_iter().collect(),
@@ -1396,7 +1409,27 @@ async fn install(
     root: &str,
     system: &str,
     host_key_path: Option<&str>,
+    session: &Session,
 ) -> Result<TargetMsg> {
+    let Some(plan) = &session.formatted else {
+        return Ok(TargetMsg::InstallFailed {
+            error: "the disks were not formatted in this session".into(),
+        });
+    };
+    let checked = inventory::disks(&[])
+        .await
+        .map_err(|e| format!("can't list the disks: {e:#}"))
+        .and_then(|present| {
+            plan.check_install(
+                &session.original_disks,
+                &present,
+                Path::new(disko::BY_PIXIE),
+            )
+        });
+    if let Err(error) = checked {
+        warn!(%error, "refusing to install the boot loader");
+        return Ok(TargetMsg::InstallFailed { error });
+    }
     screen::say("Installing the boot loader...");
     Ok(
         match nixos::install(state, stream, root, system, host_key_path).await? {
@@ -1454,6 +1487,7 @@ async fn run_disko(
             Ok(keys) => {
                 screen::say("Formatted and mounted.");
                 session.keys = keys;
+                session.formatted = Some(plan);
                 TargetMsg::DiskoDone
             }
             Err(error) => {

@@ -280,6 +280,33 @@ fn every_assignment_is_checked_even_if_the_first_disk_still_matches() {
 }
 
 #[test]
+fn boot_loader_rechecks_aliases_and_identity_after_the_copy_not_old_contents() {
+    let dir = nix_pixie::state::private_dir().unwrap();
+    let links = dir.path().join("disk/by-pixie");
+    let plan = plan("vdb");
+    let original = [disk()];
+    let check = |present: &[Disk]| plan.check_install(&original, present, &links);
+    link(&links, "main", "vdb").unwrap();
+    check(&[installed()]).unwrap();
+
+    // GRUB may use a secondary alias, not just the pin or the role.
+    let mut formatted = installed();
+    let alias = formatted.by_id.pop().unwrap();
+    let other = Disk {
+        name: "vdc".into(),
+        diskseq: 13,
+        by_id: vec![alias],
+        ..Disk::default()
+    };
+    assert!(check(&[formatted, other]).is_err());
+    let mut replaced = installed();
+    replaced.diskseq += 1;
+    assert!(check(&[replaced]).is_err());
+    link(&links, "main", "vdc").unwrap();
+    assert!(check(&[installed()]).is_err());
+}
+
+#[test]
 fn only_the_exact_successful_install_is_trusted_across_agent_restarts() {
     let dir = nix_pixie::state::private_dir().unwrap();
     let state = StateDir::create(dir.path().to_owned()).unwrap();

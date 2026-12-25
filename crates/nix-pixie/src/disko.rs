@@ -146,6 +146,21 @@ impl DiskPlan {
         Ok(())
     }
 
+    /// The copy and hooks after formatting may take a long time. Before
+    /// installing the boot loader, check every approved disk's identity and
+    /// aliases again, but not contents or mounts: disko has changed those.
+    pub fn check_install(
+        &self,
+        original: &[Disk],
+        present: &[Disk],
+        links: &Path,
+    ) -> Result<(), String> {
+        for assignment in &self.disks {
+            same_device(&assignment.device, original, present)?;
+        }
+        self.check_links(links)
+    }
+
     /// Only after successful disko: the contents and mounts should now be
     /// different, but a replacement device must not inherit retry permission.
     pub fn record_success(
