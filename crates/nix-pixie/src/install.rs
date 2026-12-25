@@ -189,21 +189,25 @@ pub async fn install(args: InstallArgs) -> Result<()> {
         after,
         mut hooks,
     } = result?;
-    let done = match after {
-        After::Ssh(check) => tokio::select! {
-            r = async {
-                verify(check, &args, &mut report).await?;
-                hooks.after(Step::Boot, None).await?;
-                no_files_left(&mut hooks, Step::Boot)
-            } => r,
-            () = crate::shutdown_signal() => Err(anyhow!("interrupted")),
-        },
-        After::Hooks(check) => tokio::select! {
-            r = boot_by_hooks(&check, &args, &mut hooks, &mut report) => r,
-            () = crate::shutdown_signal() => Err(anyhow!("interrupted")),
-        },
-        After::Nothing => Ok(()),
-    };
+    let done = shutdown
+        .run(async {
+            // The target waits for the connection to close before shutting
+            // down. A finish hook waiting for that must not keep it alive.
+            if args.then != Then::Stay {
+                hooks.after(Step::Finish, None).await?;
+                no_files_left(&mut hooks, Step::Finish)?;
+            }
+            match after {
+                After::Ssh(check) => {
+                    verify(check, &args, &mut report).await?;
+                    hooks.after(Step::Boot, None).await?;
+                    no_files_left(&mut hooks, Step::Boot)
+                }
+                After::Hooks(check) => boot_by_hooks(&check, &args, &mut hooks, &mut report).await,
+                After::Nothing => Ok(()),
+            }
+        })
+        .await;
     report.insert("hooks".into(), hooks.report());
     ui::finish();
     ui::print_result(&serde_json::Value::Object(report).to_string());
@@ -543,14 +547,25 @@ async fn boot_by_hooks(
     report: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     let step = ui::start("boot");
-    ui::show(boot_notice(check, args));
+    let mut notice = boot_notice(check, args);
+    notice.push(format!(
+        "Waiting up to {} for the boot hooks.",
+        ui::span(args.boot_timeout)
+    ));
+    ui::show(notice);
     hooks.context.expected_host_key = check.expected.as_ref().map(ToString::to_string);
     hooks.context.boot_timeout_secs = Some(args.boot_timeout.as_secs());
-    let ran = async {
+    let ran = tokio::time::timeout(args.boot_timeout, async {
         hooks.after(Step::Boot, None).await?;
         no_files_left(hooks, Step::Boot)
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(anyhow!(
+            "boot hooks timed out after {}",
+            ui::span(args.boot_timeout)
+        ))
+    });
     if let Err(e) = ran {
         report.insert(
             "hostKey".into(),
@@ -599,7 +614,9 @@ async fn verify(
     report: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     let step = ui::start("boot");
-    ui::show(boot_notice(&check, args));
+    let mut notice = boot_notice(&check, args);
+    notice.push(ssh_pace(args));
+    ui::show(notice);
     let result = wait_for_boot(&check, args, &step).await;
     let verified = check.expected.is_some();
     let entry = match &result {
@@ -679,6 +696,10 @@ fn boot_notice(check: &Check, args: &InstallArgs) -> Vec<String> {
         ),
         None => {}
     }
+    lines
+}
+
+fn ssh_pace(args: &InstallArgs) -> String {
     let pace = if args.boot_check_interval < args.boot_timeout {
         format!(
             "Checking for it every {}, for up to {}",
@@ -688,12 +709,11 @@ fn boot_notice(check: &Check, args: &InstallArgs) -> Vec<String> {
     } else {
         format!("Checking for it in {}", ui::span(args.boot_timeout))
     };
-    lines.push(if ui::interactive() {
+    if ui::interactive() {
         format!("{pace}. Press Enter once it is up to check right away.")
     } else {
         format!("{pace}.")
-    });
-    lines
+    }
 }
 
 /// Asks the installed system for its host key at the boot check interval,
@@ -1324,8 +1344,6 @@ async fn leave(
     });
     hooks.context.root = None;
     hooks.context.disk_keys = None;
-    hooks.after(Step::Finish, None).await?;
-    no_files_left(hooks, Step::Finish)?;
     let check = Check {
         addrs: Vec::new(),
         interfaces: link.interfaces().clone(),
