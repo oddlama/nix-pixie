@@ -116,17 +116,19 @@ let
           ) >&2
           rm -rf -- "$work"
           work=
-          for path in ${lib.escapeShellArgs made}; do
-            if [[ ! -e $path ]]; then
-              echo "nix-pixie: ${name}.service left no $path, so the first boot would run it again" >&2
-              exit 1
-            fi
-          done
           ran+=(${esc ''"${name}":"ran"''})
         else
           echo "nix-pixie: ${name}.service skipped, as on the first boot: its conditions don't hold" >&2
           ran+=(${esc ''"${name}":"skipped"''})
         fi
+        # Any one existing .auth file can make systemd skip the whole
+        # unit. Only the complete set means enrollment is staged.
+        for path in ${lib.escapeShellArgs made}; do
+          if [[ ! -e $path ]]; then
+            echo "nix-pixie: ${name}.service left no $path; Secure Boot preparation is incomplete" >&2
+            exit 1
+          fi
+        done
       '';
 
   units = lib.filter (name: services ? ${name} && services.${name}.enable) [

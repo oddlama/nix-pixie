@@ -189,6 +189,15 @@ pkgs.runCommand "nix-pixie-secure-boot-keys" { } ''
   echo "and skip themselves from then on" >&2
   expect "$(${both})" '{"generate-sb-keys":"skipped","prepare-sb-auto-enroll":"skipped"}'
 
+  echo "one existing file skips the unit, but is not a complete set" >&2
+  fresh
+  mkdir -p ${dir}/esp/auto
+  echo original > ${dir}/esp/auto/PK.auth
+  if ${both} 2> err; then exit 1; fi
+  grep -q 'left no ${dir}/esp/auto/KEK.auth' err
+  grep -qx original ${dir}/esp/auto/PK.auth
+  test ! -e ${dir}/sbctl/keys
+
   echo "keys a hook brought are staged, not made" >&2
   fresh
   mkdir -p ${dir}/sbctl/keys
