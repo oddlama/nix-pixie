@@ -7,21 +7,12 @@
 //! targets nearby, which they announce anyway. It reveals nothing about the
 //! code. Nothing typed is kept: there is no history.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::sync::{Arc, Mutex};
 
+use super::{Tone, paint, prompt};
 use anyhow::{Context as _, Result, bail};
 use nix_pixie_proto::code::{Code, WORDS, completions};
-use rustix::termios::{self, OptionalActions, Termios};
-use rustyline::completion::{Completer, Pair};
-use rustyline::error::{ReadlineError, Signal};
-use rustyline::highlight::{CmdKind, Highlighter};
-use rustyline::hint::Hinter;
-use rustyline::history::DefaultHistory;
-use rustyline::validate::{ValidationContext, ValidationResult, Validator};
-use rustyline::{Behavior, CompletionType, Config, Context, Editor};
 
 /// What the code needs besides its words.
 pub const NAMEPLATE_NEEDED: &str =
@@ -54,7 +45,10 @@ fn kind(token: &str) -> Token {
 /// The token the cursor at `pos` is in, and where it starts.
 fn current(line: &str, pos: usize) -> (usize, &str) {
     let before = line.get(..pos).unwrap_or(line);
-    let start = before.rfind(is_separator).map_or(0, |i| i + 1);
+    let start = before
+        .rmatch_indices(is_separator)
+        .next()
+        .map_or(0, |(i, sep)| i + sep.len());
     (start, before.get(start..).unwrap_or_default())
 }
 
@@ -128,131 +122,19 @@ pub fn invalid(line: &str) -> Option<String> {
     }
 }
 
-/// The editor's helper for a code.
-struct CodeHelper {
-    colors: bool,
-    nearby: Arc<Mutex<Nearby>>,
-}
-
-impl CodeHelper {
-    fn nearby(&self) -> Nearby {
-        self.nearby.lock().map_or_default(|n| n.clone())
-    }
-}
-
-impl Completer for CodeHelper {
-    type Candidate = Pair;
-
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        _: &Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        let (start, found) = complete(line, pos, &self.nearby());
-        let pairs = found
-            .into_iter()
-            .map(|(replacement, display)| Pair {
-                display,
-                replacement,
-            })
-            .collect();
-        Ok((start, pairs))
-    }
-}
-
-impl Hinter for CodeHelper {
-    type Hint = String;
-
-    fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<String> {
-        hint(line, pos, &self.nearby())
-    }
-}
-
-impl Highlighter for CodeHelper {
-    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        if !self.colors {
-            return Cow::Borrowed(line);
-        }
-        // Tokens no word starts with, in red: a typo shows at once.
-        let mut out = String::with_capacity(line.len());
-        let mut token = String::new();
-        let flush = |token: &mut String, out: &mut String| {
-            if !token.is_empty() && kind(token) == Token::Unknown {
-                out.push_str("\x1b[31m");
-                out.push_str(token);
-                out.push_str("\x1b[0m");
-            } else {
-                out.push_str(token);
-            }
-            token.clear();
-        };
-        for c in line.chars() {
-            if is_separator(c) {
-                flush(&mut token, &mut out);
-                out.push(c);
-            } else {
-                token.push(c);
-            }
-        }
-        flush(&mut token, &mut out);
-        Cow::Owned(out)
-    }
-
-    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
-        if self.colors {
-            Cow::Owned(format!("\x1b[2m{hint}\x1b[0m"))
+/// Mark tokens that cannot become a code word as the operator types.
+pub(super) fn highlight(line: &str) -> String {
+    let mut out = String::new();
+    for part in line.split_inclusive(is_separator) {
+        let token = part.trim_end_matches(is_separator);
+        if kind(token) == Token::Unknown {
+            out.push_str(&paint(token, Tone::Bad));
+            out.push_str(part.strip_prefix(token).unwrap_or_default());
         } else {
-            Cow::Borrowed(hint)
+            out.push_str(part);
         }
     }
-
-    fn highlight_char(&self, _line: &str, _pos: usize, _kind: CmdKind) -> bool {
-        self.colors
-    }
-}
-
-impl Validator for CodeHelper {
-    fn validate(&self, ctx: &mut ValidationContext<'_>) -> rustyline::Result<ValidationResult> {
-        Ok(match invalid(ctx.input()) {
-            Some(reason) => ValidationResult::Invalid(Some(format!("  ({reason})"))),
-            None => ValidationResult::Valid(None),
-        })
-    }
-}
-
-impl rustyline::Helper for CodeHelper {}
-
-/// If shutdown cancels the prompt, readline may still be asleep in read(2).
-/// Restore the same terminal `PreferTerm` uses before giving it back to the UI.
-struct RestoreOnCancel {
-    tty: File,
-    saved: Option<Termios>,
-}
-
-impl RestoreOnCancel {
-    fn save() -> Result<Self> {
-        let tty = File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .or_else(|_| rustix::io::dup(std::io::stdin()).map(File::from))
-            .context("opening the terminal for the code prompt")?;
-        let saved = termios::tcgetattr(&tty).context("saving terminal settings")?;
-        Ok(Self {
-            tty,
-            saved: Some(saved),
-        })
-    }
-}
-
-impl Drop for RestoreOnCancel {
-    fn drop(&mut self) {
-        let Some(saved) = &self.saved else { return };
-        let _ = termios::tcsetattr(&self.tty, OptionalActions::Now, saved);
-        // Undo readline's bracketed paste mode too.
-        let _ = rustix::io::write(&self.tty, b"\x1b[?2004l\r\n");
-    }
+    out
 }
 
 /// Asks for the code shown on the target, on the terminal. Nameplates
@@ -266,54 +148,8 @@ pub async fn ask_target_code(nearby: Arc<Mutex<Nearby>>) -> Result<Code> {
     if !super::interactive() {
         bail!("--code is needed when not running on a terminal");
     }
-    let config = Config::builder()
-        .auto_add_history(false)
-        .completion_type(CompletionType::List)
-        // The terminal itself: stdout may be a file for the result.
-        .behavior(Behavior::PreferTerm)
-        .build();
-    let mut editor = Editor::<CodeHelper, DefaultHistory>::with_config(config)
-        .context("starting the code prompt")?;
-    // With an external printer rustyline polls its SIGINT pipe alongside
-    // the tty, even if a different thread received the signal. Without a
-    // usable editing terminal, prefer the console's cancellable line input.
-    let Ok(_printer) = editor.create_external_printer() else {
-        loop {
-            let line = super::ask(PROMPT).await.context("no code given")?;
-            if let Some(reason) = invalid(&line) {
-                super::note(&[reason]);
-            } else {
-                return Ok(Code::parse(&line)?);
-            }
-        }
-    };
-    editor.set_helper(Some(CodeHelper {
-        colors: super::colors(),
-        nearby,
-    }));
-    let _terminal = super::suspend();
-    let mut restore = RestoreOnCancel::save()?;
-    // This is the command's only code prompt. If the command is cancelled,
-    // the process must be able to exit without waiting for another key.
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("code prompt".into())
-        .spawn(move || {
-            if !send.is_closed() {
-                let _ = send.send(editor.readline(PROMPT));
-            }
-        })
-        .context("starting the code prompt thread")?;
-    let answer = receive.await.context("the code prompt stopped")?;
-    // Readline returned and restored the terminal itself.
-    restore.saved = None;
-    match answer {
-        Ok(line) => Ok(Code::parse(&line)?),
-        Err(ReadlineError::Interrupted | ReadlineError::Signal(Signal::Interrupt)) => {
-            crate::exit::interrupted();
-            bail!("interrupted")
-        }
-        Err(ReadlineError::Eof) => bail!("no code given"),
-        Err(e) => Err(e).context("reading the code"),
-    }
+    let line = prompt::pairing(PROMPT, &nearby)
+        .await
+        .context("reading the code")?;
+    Ok(Code::parse(&line)?)
 }

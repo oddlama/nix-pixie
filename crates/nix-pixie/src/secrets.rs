@@ -225,33 +225,27 @@ pub async fn gather(
         warn!(%path, "a hook provided a key the layout doesn't read; not sending it");
     }
     check_terminal(&missing)?;
-    // rpassword reads the terminal itself.
-    let _terminal = (!missing.is_empty()).then(ui::suspend);
     for need in missing {
-        let file = tokio::task::spawn_blocking(move || ask(&need))
-            .await
-            .context("asking for a passphrase")??;
-        files.push(file);
+        files.push(ask(&need).await.context("asking for a passphrase")?);
     }
     Ok(files)
 }
 
-fn ask(need: &Need) -> Result<KeyFile> {
+async fn ask(need: &Need) -> Result<KeyFile> {
     let what = need.users.join(", ");
     for _ in 0..ATTEMPTS {
-        let first = Zeroizing::new(
-            rpassword::prompt_password(format!("Passphrase for {what} ({}): ", need.path))
-                .context("reading the passphrase from the terminal")?,
-        );
+        let first = ui::passphrase(&format!("Passphrase for {what} ({}): ", need.path))
+            .await
+            .context("reading the passphrase from the terminal")?;
         if let Err(reason) = check(need, first.as_bytes()) {
-            eprintln!("{reason}");
+            ui::note(&[reason]);
             continue;
         }
-        let again = Zeroizing::new(
-            rpassword::prompt_password("Again: ").context("reading the passphrase")?,
-        );
+        let again = ui::passphrase("Again: ")
+            .await
+            .context("confirming the passphrase")?;
         if *first != *again {
-            eprintln!("They differ.");
+            ui::note(&["They differ.".into()]);
             continue;
         }
         return Ok(KeyFile {

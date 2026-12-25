@@ -43,7 +43,7 @@ fn view<'a>(steps: &'a [Step], panel: &'a [String], now: Instant) -> View<'a> {
 fn live(v: &View<'_>) -> Vec<String> {
     match render(v) {
         Rendered::Live(lines) => lines,
-        Rendered::Scrollback(text) => panic!("expected a live region, got {text:?}"),
+        other @ Rendered::Scrollback { .. } => panic!("expected a live region, got {other:?}"),
     }
 }
 
@@ -208,12 +208,37 @@ fn a_question_can_drop_steps_but_not_targets_or_disks() {
     for (width, height) in [(60, 5), (24, 7), (8, 2), (0, 0)] {
         v.width = width;
         v.height = height;
-        assert_eq!(
-            render(&v),
-            Rendered::Scrollback(format!("{}\n{question}", panel.join("\n"))),
-            "{width}x{height}"
-        );
+        let Rendered::Scrollback {
+            panel: text,
+            prompt,
+        } = render(&v)
+        else {
+            panic!("{width}x{height} hid part of the panel");
+        };
+        assert_eq!(text, format!("{}\n", panel.join("\n")));
+        assert_eq!(prompt.concat().replace(' ', ""), question.replace(' ', ""));
     }
+}
+
+#[test]
+fn retry_errors_count_every_line_before_deciding_whether_the_prompt_fits() {
+    let panel = ["failed:\n  retry after fixing:\n  file.nix".into()];
+    let mut v = view(&[], &panel, Instant::now());
+    v.prompt = Some("Try again? ");
+    v.asking = true;
+    v.height = 6;
+    let rows = live(&v);
+    assert_eq!(
+        &rows[1..],
+        [
+            "failed:",
+            "  retry after fixing:",
+            "  file.nix",
+            "Try again? "
+        ]
+    );
+    v.height = 5;
+    assert!(matches!(render(&v), Rendered::Scrollback { .. }));
 }
 
 #[test]

@@ -266,8 +266,11 @@ pub struct View<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rendered {
     Live(Vec<String>),
-    /// Print the full panel and question once, letting the terminal scroll.
-    Scrollback(String),
+    /// Commit the whole panel to scrollback, keeping the question live.
+    Scrollback {
+        panel: String,
+        prompt: Vec<String>,
+    },
 }
 
 /// The live region's rows, top to bottom: a rule, the steps, and if
@@ -279,24 +282,23 @@ pub fn render(view: &View<'_>) -> Rendered {
     let width = if view.width == 0 { 80 } else { view.width };
     let height = if view.height == 0 { 24 } else { view.height };
     let columns = width.saturating_sub(1);
-    let fit = |line: &str| truncate(line, columns);
+    let fit = |line: &str| truncate(&line.replace(['\n', '\r', '\t'], " "), columns);
     let rule = paint(&"─".repeat(columns), Tone::Dim, view.colors);
     let available = height.saturating_sub(1).max(1);
 
-    let mut said: Vec<String> = view.panel.iter().flat_map(|l| wrap(l, columns)).collect();
+    let mut said: Vec<String> = view.panel.iter().flat_map(|l| rows(l, columns)).collect();
     if let Some(prompt) = view.prompt {
-        let prompt = paint(prompt, Tone::Bold, view.colors);
-        said.extend(wrap(&prompt, columns));
+        let mut prompt = prompt_rows(prompt, columns, view.colors);
         // Never ask for approval with part of the target or disk list hidden.
         // Unknown dimensions aren't grounds to assume the question fits.
-        if view.width <= 1 || view.height == 0 || said.len() + 1 > available {
-            let mut text = String::new();
+        if view.width <= 1 || view.height == 0 || said.len() + prompt.len() + 1 > available {
+            let mut panel = String::new();
             for line in view.panel {
-                let _ = writeln!(text, "{line}");
+                let _ = writeln!(panel, "{line}");
             }
-            text.push_str(&prompt);
-            return Rendered::Scrollback(text);
+            return Rendered::Scrollback { panel, prompt };
         }
+        said.append(&mut prompt);
     }
     if said.len() + 1 > available {
         // A transient notice, not a question: keep its end.
@@ -318,6 +320,25 @@ pub fn render(view: &View<'_>) -> Rendered {
         lines.extend(said);
     }
     Rendered::Live(lines)
+}
+
+/// Errors in a retry panel can contain embedded line breaks. Count every
+/// physical row or a redraw will start partway down the previous frame.
+fn rows(text: &str, columns: usize) -> impl Iterator<Item = String> {
+    text.split('\n')
+        .flat_map(move |line| wrap(&line.replace(['\r', '\t'], " "), columns))
+}
+
+/// Leave room for an answer even if the question ends near the right edge.
+pub(super) fn prompt_rows(question: &str, columns: usize, colors: bool) -> Vec<String> {
+    let mut rows: Vec<_> = rows(&paint(question, Tone::Bold, colors), columns).collect();
+    if rows
+        .last()
+        .is_some_and(|row| columns.saturating_sub(width(row)) < 8)
+    {
+        rows.push(String::new());
+    }
+    rows
 }
 
 /// The steps, in at most `rows` lines: around the current step if they

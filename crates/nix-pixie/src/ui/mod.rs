@@ -15,11 +15,12 @@
 //! One global console owns stderr. Tracing's writer ([`log_writer`]), the
 //! steps, questions and a thread that animates the spinner and reads
 //! answers all go through its lock, so nothing lands in the middle of a
-//! redraw. Programs that need the terminal for themselves (hooks, passphrase
-//! prompts) get it with [`suspend`].
+//! redraw. [`prompt`] owns terminal echo while asking, so a redraw can also
+//! restore the answer and cursor. Hooks get the terminal with [`suspend`].
 
 pub mod code;
 mod input;
+mod prompt;
 pub mod render;
 
 use std::fmt::Write as _;
@@ -32,6 +33,7 @@ use tokio::sync::Notify;
 use crate::events;
 
 pub use input::{Input, Serviced};
+pub(crate) use prompt::passphrase;
 pub use render::{Status, Step, Tone, duration, span};
 
 use render::{FRAME, Rendered, View, render};
@@ -86,13 +88,14 @@ struct Console {
 }
 
 /// What the console shows, and where the region is on the screen.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     steps: Vec<Step>,
     panel: Vec<String>,
-    /// While asking, `None` means the question is already in scrollback.
-    prompt: Option<String>,
-    asking: bool,
+    prompt: Option<prompt::Display>,
+    /// Terminal output held back while we cannot safely redraw a prompt.
+    pending: Pending,
+    dimensions: (usize, usize),
     /// Rows of the region on the screen. The cursor is on the last one.
     drawn: usize,
     /// Nesting of [`suspend`]: while above 0, the terminal isn't ours.
@@ -170,14 +173,18 @@ fn to_top(drawn: usize, out: &mut String) {
     }
 }
 
-/// Writes `lines` from the cursor on, each clearing what was there before.
-fn push_lines(out: &mut String, lines: &[String]) {
+/// Draw the rows, erase leftovers, then place the cursor in the answer.
+fn push_lines(out: &mut String, lines: &[String], left: usize) {
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
         out.push_str(line);
         out.push_str("\x1b[K");
+    }
+    out.push_str("\x1b[J");
+    if left > 0 {
+        let _ = write!(out, "\x1b[{left}D");
     }
 }
 
@@ -226,35 +233,47 @@ impl Console {
 
     /// Whether the region is ours to draw right now.
     fn drawing(&self, s: &State) -> bool {
-        self.live() && s.suspended == 0 && !s.finished && (!s.asking || s.prompt.is_some())
+        self.live() && s.suspended == 0 && !s.finished
     }
 
     fn push_region(&self, s: &mut State, out: &mut String) {
         let (width, height) = size();
-        let rendered = render(&View {
-            steps: &s.steps,
-            panel: &s.panel,
-            prompt: s.prompt.as_deref(),
-            asking: s.asking,
-            now: Instant::now(),
-            width,
-            height,
-            colors: self.settings.colors,
-        });
-        match rendered {
-            Rendered::Live(lines) => {
-                push_lines(out, &lines);
-                out.push_str("\x1b[J");
-                s.drawn = lines.len();
+        s.dimensions = (width, height);
+        let columns = prompt::columns(width);
+        let colors = self.settings.colors;
+        let mut lines = if let Some(p) = &s.prompt
+            && p.standalone
+        {
+            render::prompt_rows(&p.question, columns, colors)
+        } else {
+            match render(&View {
+                steps: &s.steps,
+                panel: &s.panel,
+                prompt: s.prompt.as_ref().map(|p| p.question.as_str()),
+                asking: s.prompt.is_some(),
+                now: Instant::now(),
+                width,
+                height,
+                colors,
+            }) {
+                Rendered::Live(lines) => lines,
+                Rendered::Scrollback { panel, prompt } => {
+                    out.push_str("\x1b[J");
+                    out.push_str(&panel);
+                    s.panel.clear();
+                    if let Some(p) = &mut s.prompt {
+                        p.standalone = true;
+                    }
+                    prompt
+                }
             }
-            Rendered::Scrollback(text) => {
-                out.push_str("\x1b[J");
-                out.push_str(&text);
-                s.panel.clear();
-                s.prompt = None;
-                s.drawn = 0;
-            }
-        }
+        };
+        let left = s
+            .prompt
+            .as_ref()
+            .map_or(0, |p| p.append(&mut lines, columns, colors));
+        push_lines(out, &lines, left);
+        s.drawn = lines.len();
     }
 
     /// Draws the region over itself.
@@ -273,14 +292,38 @@ impl Console {
 
     /// Prints `text` into the scrollback: above the region, which moves down.
     fn print_above(&self, s: &mut State, text: &str) {
-        if !self.drawing(s) {
-            write(&with_newline(text));
+        self.output(s, text, Stream::Diagnostic);
+    }
+
+    fn output(&self, s: &mut State, text: &str, stream: Stream) {
+        let result = matches!(stream, Stream::Result);
+        let terminal = if result {
+            std::io::stdout().is_terminal()
+        } else {
+            std::io::stderr().is_terminal()
+        };
+        let plain_question = !self.live() && s.prompt.as_ref().is_some_and(|p| !p.separate);
+        if (terminal && (s.suspended > 0 || (!self.live() && s.prompt.is_some())))
+            || (!result && plain_question)
+        {
+            s.pending.push(text, stream);
+            return;
+        }
+        if !self.drawing(s) || !terminal || (result && s.drawn == 0) {
+            stream.write(&with_newline(text));
             return;
         }
         let mut out = String::from(SYNC_BEGIN);
         to_top(s.drawn, &mut out);
         out.push_str("\x1b[J");
-        out.push_str(&with_newline(text));
+        if result {
+            // Preserve the stdout/stderr boundary even on a shared tty.
+            write(&out);
+            out.clear();
+            stream.write(&with_newline(text));
+        } else {
+            out.push_str(&with_newline(text));
+        }
         self.push_region(s, &mut out);
         out.push_str(SYNC_END);
         write(&out);
@@ -308,7 +351,11 @@ impl Console {
         let wanted = s.input.waiting > 0;
         // A line typed while nobody asks was echoed into the region: take it
         // (a stray `y` mustn't answer the next question) and redraw.
-        let guard = self.drawing(&s) && s.input.tty && s.drawn > 0 && input::foreground();
+        let guard = self.drawing(&s)
+            && s.prompt.is_none()
+            && s.input.tty
+            && s.drawn > 0
+            && input::foreground();
         if wanted || guard {
             let serviced = s.input.service(wanted);
             if self.live() && s.input.tty && s.drawn > 0 && serviced.newlines > 0 && input::echoes()
@@ -328,11 +375,14 @@ impl Console {
         let frame = s
             .started
             .map_or(0, |t| t.elapsed().as_millis() / FRAME.as_millis());
-        let spinning = !s.asking
+        let spinning = s.prompt.is_none()
             && s.steps
                 .iter()
                 .any(|step| matches!(step.status, Status::Running { .. }));
-        if s.dirty || (spinning && frame != s.frame) {
+        if s.dirty
+            || (spinning && frame != s.frame)
+            || (s.prompt.is_some() && size() != s.dimensions)
+        {
             s.frame = frame;
             self.redraw(&mut s);
         }
@@ -461,7 +511,7 @@ fn begin(key: &str, detail: &str, announce: bool) -> Running {
         };
         let line = format!("▸ {}{detail}", step.label);
         if !console.live() {
-            write(&with_newline(&line));
+            console.print_above(&mut s, &line);
         } else if announce {
             let line = render::paint(&line, Tone::Dim, console.settings.colors);
             console.print_above(&mut s, &line);
@@ -549,12 +599,12 @@ pub fn show(lines: Vec<String>) {
     events::notice(&lines);
     let console = console();
     let mut s = console.lock();
-    if console.drawing(&s) {
+    if console.drawing(&s) && s.prompt.is_none() {
         s.panel = lines;
         console.redraw(&mut s);
     } else if !lines.is_empty() {
         // Set apart from the log lines before it.
-        write(&format!("\n{}", with_newline(&lines.join("\n"))));
+        console.print_above(&mut s, &format!("\n{}", lines.join("\n")));
     }
 }
 
@@ -562,6 +612,9 @@ pub fn show(lines: Vec<String>) {
 pub fn commit() {
     let console = console();
     let mut s = console.lock();
+    if s.prompt.is_some() {
+        return;
+    }
     let panel = std::mem::take(&mut s.panel);
     if !panel.is_empty() {
         console.print_above(&mut s, &panel.join("\n"));
@@ -582,34 +635,13 @@ pub fn note(lines: &[String]) {
 /// `None` once input has ended.
 pub async fn ask(question: &str) -> Option<String> {
     events::question(question);
-    let console = console();
-    {
-        let mut s = console.lock();
-        s.input.drop_typeahead();
-        if console.drawing(&s) {
-            s.prompt = Some(question.to_string());
-            s.asking = true;
-            console.redraw(&mut s);
-        } else {
-            write(question);
+    match prompt::ask(question).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::error!(%error, "could not read the answer");
+            None
         }
     }
-    let answer = line().await;
-    let mut s = console.lock();
-    s.asking = false;
-    if s.prompt.take().is_some() {
-        let mut record = std::mem::take(&mut s.panel);
-        record.push(format!(
-            "{}{}",
-            paint(question, Tone::Bold),
-            answer.as_deref().unwrap_or_default()
-        ));
-        console.print_above(&mut s, &record.join("\n"));
-    } else if !s.input.tty || answer.is_none() {
-        // Nothing echoed the answer: show it, and end the question's line.
-        write(&format!("{}\n", answer.as_deref().unwrap_or_default()));
-    }
-    answer
 }
 
 /// Asks a yes/no `question`. Anything but `y` or `yes` is no, so is the end
@@ -697,8 +729,8 @@ pub async fn line() -> Option<String> {
     }
 }
 
-/// While held, the terminal belongs to someone else (a hook, a passphrase
-/// prompt): the region is cleared and neither drawn nor is stdin read.
+/// While held, the terminal belongs to someone else (e.g. a hook): the
+/// region is cleared, terminal output held back and stdin left alone.
 #[must_use = "the terminal is given back when this is dropped"]
 #[derive(Debug)]
 pub struct Suspended(());
@@ -719,7 +751,10 @@ impl Drop for Suspended {
         let console = console();
         let mut s = console.lock();
         s.suspended = s.suspended.saturating_sub(1);
-        console.redraw(&mut s);
+        if s.suspended == 0 {
+            s.pending.flush();
+            console.redraw(&mut s);
+        }
     }
 }
 
@@ -740,7 +775,6 @@ pub fn finish() {
             events::step(&step.key, events::State::Failed, &step.detail);
         }
     }
-    s.asking = false;
     s.prompt = None;
     console.redraw(&mut s);
     if console.drawing(&s) && s.drawn > 0 {
@@ -756,15 +790,61 @@ pub fn print_result(line: &str) {
     events::result(line);
     let console = console();
     let mut s = console.lock();
-    let shared = console.drawing(&s) && s.drawn > 0 && std::io::stdout().is_terminal();
-    if shared {
-        Console::clear(&mut s);
+    console.output(&mut s, line, Stream::Result);
+}
+
+/// The two streams can share a terminal but must never share a log file.
+#[derive(Debug, Clone, Copy)]
+enum Stream {
+    Diagnostic,
+    Result,
+}
+
+impl Stream {
+    fn write(self, text: &str) {
+        match self {
+            Self::Diagnostic => write(text),
+            Self::Result => {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(text.as_bytes());
+                let _ = stdout.flush();
+            }
+        }
     }
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(with_newline(line).as_bytes());
-    let _ = stdout.flush();
-    if shared {
-        console.redraw(&mut s);
+}
+
+/// Hooks can run for a long time. Bound diagnostic buffering, but never
+/// discard a command's result.
+#[derive(Debug, Default)]
+struct Pending {
+    lines: Vec<(String, Stream)>,
+    bytes: usize,
+    omitted: usize,
+}
+
+impl Pending {
+    fn push(&mut self, text: &str, stream: Stream) {
+        if matches!(stream, Stream::Diagnostic) && self.bytes + text.len() > 1024 * 1024 {
+            self.omitted += 1;
+            return;
+        }
+        let line = with_newline(text);
+        self.bytes += line.len();
+        self.lines.push((line, stream));
+    }
+
+    fn flush(&mut self) {
+        for (line, stream) in self.lines.drain(..) {
+            stream.write(&line);
+        }
+        if self.omitted > 0 {
+            write(&format!(
+                "{} messages omitted while the terminal was busy\n",
+                self.omitted
+            ));
+        }
+        self.bytes = 0;
+        self.omitted = 0;
     }
 }
 

@@ -6,10 +6,11 @@
 //! summary for the running step, much like Nix's own progress bar
 //! (`3/17 built · 120/400 copied · 1.2/3.4 GiB · building linux-6.12`).
 //! Warnings become log lines, errors are printed as Nix wrote them, and
-//! everything else is logged at debug level. In plain mode Nix writes to
-//! stderr itself, as it always does.
+//! everything else is logged at debug level. With redirected stderr and no
+//! events Nix writes there itself.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -394,12 +395,12 @@ pub struct Output {
     pub progress: Progress,
 }
 
-/// Runs `nix` without input, keeping its stdout. On a live console its
-/// progress goes into the running step (see the module documentation);
-/// otherwise its stderr is ours.
+/// Runs `nix` without input, keeping its stdout. A terminal always goes
+/// through the console, even when it can't redraw: a hook may have a PIN
+/// prompt open while we push the program it requested.
 pub async fn run(mut command: tokio::process::Command) -> Result<Output> {
     command.stdin(Stdio::null()).stdout(Stdio::piped());
-    if !ui::live() && !events::enabled() {
+    if !std::io::stderr().is_terminal() && !events::enabled() {
         let output = command
             .stderr(Stdio::inherit())
             .output()
