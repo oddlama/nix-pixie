@@ -501,8 +501,11 @@ pixie = nix-pixie.lib.mkPixie {
 
 `after` and `before` refer to other hooks or to the steps of the install:
 `approve`, `facter`, `host-key`, `disks`, `build`, `format`, `copy`, `install`,
-`secure-boot`, `finish` and `boot`. A hook runs as early as that allows, with your terminal
-attached, so it can ask for a YubiKey touch.
+`secure-boot`, `finish` and `boot`. A hook runs as early as that allows, with
+your terminal attached, so it can ask for a YubiKey touch. Cancelling a hook
+stops its local process group, not programs that detached from that group or
+work already started on the target. Have hooks wait for their children and
+check for side effects before retrying.
 
 - **`$PIXIE_CONTEXT`** is a JSON file with what is known so far: the machine,
   the target's inventory, the pulled host key, the chosen disks, the built
@@ -564,10 +567,10 @@ pairing), so a hook can't change what the others do.
 When a hook fails, say after a mistyped YubiKey PIN, you are asked whether to
 run it again, with a fresh `$PIXIE_OUT`. The same goes for evaluating and
 building your configuration, so you can fix a typo or a missing `git add` in
-another terminal without pairing again. Every build, including the first one after hooks, must still match the
-planned disks, mounts, boot loader, platform and SSH server. If any change,
-restore the settings or restart the installation. Without a terminal, the first failure aborts the
-install.
+another terminal without pairing again. Every build, including the first one
+after hooks, must still match the planned disks, mounts, boot loader, platform
+and SSH server. If any change, restore the settings or restart the installation.
+Without a terminal, the first failure aborts the install.
 
 ### Encrypted disks
 

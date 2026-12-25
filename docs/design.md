@@ -986,7 +986,12 @@ the repository, at points of the install.
   - stdin: the operator's terminal, not data: rekeying may need a
     YubiKey PIN or touch. The live console steps aside while a hook runs.
     stdout goes to the controller's stderr, since the controller's stdout
-    is its JSON result.
+    is its JSON result. Each hook gets its own process group and, when the
+    controller owns the foreground terminal, foreground access. Cancellation
+    kills that group before reaping its leader, then restores the terminal.
+    Detached jobs and commands already running on the target aren't part of
+    the group. PTY and descendant tests exercise this in `tests/lifecycle.rs`
+    and `tests/hooks.rs`.
   - `$PIXIE_CONTEXT`: a JSON file with the hook's name and step, the
     machine, configuration and flake, the target (id, label, inventory),
     and what is known so far: the pulled host key (from `host-key`), the
