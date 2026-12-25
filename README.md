@@ -231,11 +231,13 @@ between are:
   `--then stay` replace the reboot. For unattended installs, supply the code
   and secrets up front and redirect stdin from `/dev/null`. `--yes` alone
   doesn't disable interactive retries when stdin is a terminal.
-- **Output:** when stderr isn't a terminal, or with `TERM=dumb`, nothing is
-  redrawn: each step is announced on a line of its own (`▸ Send the system`)
-  and Nix prints its own output, which is what you want in a log file or CI.
-  `NO_COLOR` turns off colours, and `RUST_LOG=nix_pixie=debug` shows more of
-  what happens.
+- **Output:** on a live terminal, messages scroll above the prompt. Your
+  answer and cursor stay in place, including when you type a pairing code.
+  Passphrases aren't echoed. While a hook owns the terminal, or a prompt
+  can't be redrawn (`TERM=dumb`), controller messages wait until it's done.
+  Redirect stderr for a plain log with one line per step and Nix's own
+  output. `NO_COLOR` turns off colours, and `RUST_LOG=nix_pixie=debug` shows
+  more of what happens.
 - **Interruptions:** after approval, a lost connection normally triggers a
   reconnect after about 30 seconds. The controller tries for up to 10 minutes.
   The target finishes its current operation; interrupted copies restart,

@@ -16,7 +16,7 @@ we build on them.
 | NetworkManager on the operator's machine (direct cable) | done: the installer sends router advertisements on links nobody else serves, which keep NetworkManager's default profile up; without them its behaviour is pinned down | `checks.vm-link-local` (a whole install over the cable, throttled to span two of its 45 s rounds) |
 | Agent service (target-shown code, rotation) | done | `checks.vm-pairing` |
 | Controller `id` / `pair` / `serve` (scriptable, no full-screen TUI) | done | `checks.vm-pairing` |
-| Controller console: live step list with Nix's progress, log lines above, questions below; plain lines without a terminal | done | unit tests of the rendering and of Nix's log; `checks.vm-install-hooks` (live, on a pty, Enter for the boot check), every other VM test (plain) |
+| Controller console: live step list with Nix's progress, log lines above, questions below; plain lines without a terminal | done | rendering and Nix log tests, PTY tests with concurrent output, `checks.vm-pairing` (Tab completion), `checks.vm-install-hooks` (retry and boot check) |
 | Installer ISO (`packages.installer-iso`) | builds, boots with UEFI, installs | `checks.vm-iso-uefi` (the image plus the test backdoor, link-local only); BIOS boot of the ISO only by hand |
 | Release ISOs: x86_64 and aarch64, built by GitHub Actions for each published release, with checksums and build provenance attestations (`.github/workflows/release.yml`) | set up, not run yet | `actionlint` and `zizmor` in the treefmt check; the x86_64 ISO builds locally (1.5 GB, GitHub allows 2 GiB per file) |
 | UEFI with systemd-boot (EFI system partition, boot entry in the firmware's variables) | done | `checks.vm-iso-uefi` |
@@ -664,39 +664,38 @@ Implemented in `crates/nix-pixie/src/ui/`, for every controller command.
   on what they do or did. The list is refined as more is known: the
   machine's optional steps and its hooks once it is approved, disk keys and
   the boot check once its configuration is evaluated.
-- **Questions** are asked at the bottom of the region, with the cursor after
-  them. Once answered, what was shown with the question, the question and the
-  answer move up into the scrollback, which so reads as a transcript of log
-  lines and decisions. If the panel and prompt don't fit, print them in full
-  to scrollback before reading the answer instead of hiding any disks. At the end the region stays on the screen as the
-  final summary, and the JSON result follows below it.
+- **Questions** stay at the bottom of the region. The controller, not the
+  terminal driver, echoes the answer. Each redraw restores it, its cursor
+  and any pairing-code hint together. Passphrases never reach the renderer.
+  Once answered, the panel, question and visible answer move into scrollback
+  as a transcript of decisions. If they don't fit, the whole panel goes to
+  scrollback first, so no disks are hidden. The question stays live below it.
+  At the end the region stays as the final summary, with the JSON result below.
 - **Plain** for pipes, files and the journal: a line per step as it starts
-  (`▸ Send the system (into /mnt, zfs)`), everything said printed as it
-  comes, no colour, nothing redrawn, and Nix's own output on stderr as
-  before. The VM tests run this way, except `vm-install-hooks`, which runs
-  the controller on a pty with `TERM` set and presses Enter for the boot
-  check.
+  (`▸ Send the system (into /mnt, zfs)`), no colour or cursor movement, and
+  Nix's own output on stderr unless events were requested. The pairing code
+  and passphrases are still asked on the input terminal when stderr is a file.
 - **One owner of stderr.** Tracing writes through the console
   (`ui::log_writer`, installed by `main.rs`): a log line clears the region,
-  is printed, and the region is drawn again below it. A thread draws the
-  spinner and reads stdin. Step lines are cut to the terminal's width and
+  is printed, and the region is drawn again below it. The same holds for
+  notices and results sharing the terminal. Step lines are cut to its width and
   what is said is wrapped, so every row is accounted for; the region never
   takes more than the terminal's height minus a row, and a long list shows a
   window around the running step. Redraws use synchronized output where the
   terminal knows it.
-- **stdin is never read blocking.** A blocking read can't be cancelled: the
-  process couldn't exit while one waits, and it would take the next line
-  from a hook that reads the terminal itself. stdin is polled, and read only
-  while somebody waits for a line, or to drop a line typed while nobody
-  asked. On a terminal that line was echoed into the region (which is redrawn
-  a row lower), and a stray `y` mustn't answer the next question; before a
-  question, what was typed ahead is flushed as well. Input from a pipe or a
-  file is a script's answers and kept in order. Only the foreground process
-  drops input; in the background, reading the terminal would stop it.
-- **Hooks and passphrase prompts** get the terminal to themselves
-  (`ui::suspend`): the region is cleared and neither drawn nor is stdin read
-  until they are done. A hook's output follows a line naming it.
-- **Nix's progress.** On a live console, `nix build` and `nix copy` run with
+- **Input is cancellable.** Live prompts poll for keys with echo and
+  canonical mode disabled. The asking future owns the editor and restores
+  the terminal on drop, so no reader can linger and steal a hook's input.
+  The spinner thread handles plain lines and Enter for the boot check, and
+  drops stray lines while nobody asks. A stray `y` mustn't approve a disk:
+  terminal typeahead is flushed before asking. Scripted answers on pipes and
+  files are kept in order.
+- **Hooks** get the terminal to themselves (`ui::suspend`). The region is
+  cleared and the controller doesn't read stdin. Output destined for that
+  terminal waits until the hook returns, just as it waits for an answer
+  on a dumb terminal where redrawing isn't possible. The diagnostic buffer
+  is limited to 1 MiB; excess messages are counted and reported on return.
+- **Nix's progress.** On a terminal, `nix build` and `nix copy` run with
   `--log-format internal-json` and stdin from `/dev/null` (so Nix never asks,
   e.g. about a flake's `nixConfig`). Their activities add up to the running
   step's detail the way Nix's own progress bar adds them up (`actBuilds`,
@@ -707,7 +706,7 @@ Implemented in `crates/nix-pixie/src/ui/`, for every controller command.
 - **Why not a full-screen TUI (yet).** An alternate screen gives up the
   scrollback, which is the transcript, and copy and paste with it. It would
   have to be left for every hook that needs the terminal (agenix-rekey with
-  a YubiKey PIN) and every passphrase prompt, and it is a second front end
+  a YubiKey PIN), and it is a second front end
   to keep apart from the scriptable one. The inline region gets the steps,
   the progress and the questions where the operator looks, and degrades to
   plain lines by itself. A full-screen view earns its keep once several
