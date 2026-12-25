@@ -912,6 +912,8 @@ async fn prepare(
 
     let step = ui::start("disks");
     let choices = choose_disks(&disko, machine, &inventory.disks, &mut requested, args.yes).await?;
+    let planned = planned_facts(&facts, &choices);
+    plan::check_grub_devices(&planned.boot, &choices, &inventory.disks)?;
     let formatting = choices.iter().map(|c| c.disk.as_str()).collect();
     plan::check_name_clashes(&plan::created_names(&disko), &formatting, &inventory.disks)
         .map_err(|reason| anyhow!(reason))?;
@@ -937,7 +939,7 @@ async fn prepare(
 
     let built = build(
         &configuration,
-        &planned_facts(&facts, &choices),
+        &planned,
         machine.secure_boot.prepare_keys,
         roots,
     )
@@ -953,7 +955,7 @@ async fn prepare(
         choices,
         built,
         disko,
-        boot: facts.boot,
+        boot: planned.boot,
         ssh: facts.ssh,
         mounts: facts.mounts,
         host_key,
@@ -1042,8 +1044,16 @@ pub fn planned_facts(facts: &Facts, choices: &[Choice]) -> Facts {
                 replacements.insert(old, pin);
             }
         }
-        // A whole-disk filesystem may name the device directly. Apply all
-        // replacements at once, including a swap of two existing pins.
+        // disko passes the disk's device to GRUB for BIOS boot partitions
+        // and to whole-disk filesystems. Replace exact paths simultaneously
+        // (including a swap of existing pins), never other aliases.
+        for device in &mut planned.boot.grub_devices {
+            if device != "nodev"
+                && let Some(pin) = replacements.get(device)
+            {
+                device.clone_from(pin);
+            }
+        }
         for mount in &mut planned.mounts {
             if let Some(pin) = mount.source.as_ref().and_then(|s| replacements.get(s)) {
                 mount.source = Some((*pin).clone());

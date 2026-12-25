@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use nix_pixie::plan::*;
-use nix_pixie::system::{Built, Disko, DiskoDisk, Encryption, parse_build_output};
+use nix_pixie::system::{Boot, Built, Disko, DiskoDisk, Encryption, parse_build_output};
 use nix_pixie_proto::inventory::{Content, Disk};
 
 fn disk(name: &str, by_id: &[&str]) -> Disk {
@@ -233,6 +233,79 @@ fn fixed_devices_must_be_on_the_target_and_are_not_choosable() {
         format!("{err:#}").contains("can only find disks named"),
         "{err:#}"
     );
+}
+
+fn grub(devices: &[&str]) -> Boot {
+    Boot {
+        grub: true,
+        grub_efi: true,
+        grub_devices: devices.iter().map(|d| (*d).to_string()).collect(),
+        ..Boot::default()
+    }
+}
+
+#[test]
+fn grub_accepts_aliases_of_chosen_disks_and_only_links_the_agent_creates() {
+    let mixed = disko(&[
+        ("main", Some("/dev/disk/by-pixie/os")),
+        ("data", Some("/dev/disk/by-id/virtio-pixie-b")),
+    ]);
+    let choices = done(plan(&mixed, false, &[("os", "vdb")]).unwrap());
+    let mut disks = target();
+    disks[2].by_id.push("wwn-data".into());
+    let boot = grub(&[
+        "nodev",
+        "/dev/disk/by-pixie/os",
+        "/dev/vdc",
+        "/dev/disk/by-id/wwn-data",
+        "/dev/disk/by-id/virtio-pixie-a",
+    ]);
+    check_grub_devices(&boot, &choices, &disks).unwrap();
+    for link in ["/dev/disk/by-pixie/main", "/dev/disk/by-pixie/data"] {
+        assert!(check_grub_devices(&grub(&[link]), &choices, &disks).is_err());
+    }
+    let pinned = done(plan(&agnostic(), true, &[("main", "vdb")]).unwrap());
+    let placeholder = grub(&["/dev/disk/by-pixie/main"]);
+    assert!(check_grub_devices(&placeholder, &pinned, &disks).is_err());
+}
+
+#[test]
+fn every_grub_write_must_resolve_uniquely_without_guessing() {
+    let choices = done(plan(&agnostic(), false, &[("main", "vdb")]).unwrap());
+    let mut disks = target();
+    disks[1].by_id.push("wwn-alias".into());
+    let check = |device, disks: &[Disk]| {
+        check_grub_devices(&grub(&["/dev/vdb", "nodev", device]), &choices, disks)
+    };
+    for bad in [
+        "/dev/vda",
+        "/dev/vdc",
+        "/dev/disk/by-id/virtio-pixie-b",
+        "/dev/disk/by-id/missing",
+        "/dev/vdb1",
+        "/dev/disk/by-id/virtio-pixie-a-part1",
+        "/dev/disk/by-label/main",
+        "/dev/disk/by-pixie/main/../main",
+        "/dev/pixie-a",
+        "pixie-a",
+        "virtio-pixie-a",
+        "vdb",
+        "nodev ",
+    ] {
+        let error = check(bad, &disks).unwrap_err().to_string();
+        assert!(error.contains("GRUB") && error.contains(bad), "{error}");
+    }
+    let alias = "/dev/disk/by-id/wwn-alias";
+    check(alias, &disks).unwrap();
+    disks[2].by_id.push("wwn-alias".into());
+    assert!(check(alias, &disks).is_err());
+    disks[1].by_id.pop();
+    assert!(check(alias, &disks).is_err());
+
+    check_grub_devices(&grub(&["nodev"]), &[], &[]).unwrap();
+    let mut disabled = grub(&["/dev/vdc"]);
+    disabled.grub = false;
+    check_grub_devices(&disabled, &[], &[]).unwrap();
 }
 
 #[test]

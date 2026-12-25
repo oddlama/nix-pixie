@@ -68,7 +68,6 @@ const FACTS: &str = r#"config: {
   boot =
     let
       loader = config.boot.loader;
-      grubDevices = builtins.concatMap (m: m.devices) loader.grub.mirroredBoots;
     in {
       systemdBoot = loader.systemd-boot.enable;
       lanzaboote = config.boot.lanzaboote.enable or false;
@@ -82,7 +81,11 @@ const FACTS: &str = r#"config: {
         else null;
       grub = loader.grub.enable;
       grubEfi = loader.grub.efiSupport;
-      grubBios = builtins.any (d: d != "nodev") grubDevices;
+      # NixOS folds device and devices into mirroredBoots and runs
+      # install-grub for each entry, including explicitly added mirrors.
+      grubDevices = if loader.grub.enable
+        then builtins.concatMap (m: m.devices) loader.grub.mirroredBoots
+        else [ ];
       efiVariables = loader.efi.canTouchEfiVariables;
       espMountPoint = loader.efi.efiSysMountPoint;
     };
@@ -180,7 +183,7 @@ impl Mount {
     }
 }
 
-/// The configuration's boot loaders, as far as the firmware matters.
+/// The configuration's boot loaders, their destinations and firmware requirements.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(
@@ -203,8 +206,9 @@ pub struct Boot {
     pub grub: bool,
     /// GRUB installs an EFI binary.
     pub grub_efi: bool,
-    /// GRUB installs to at least one disk's boot sector (BIOS).
-    pub grub_bios: bool,
+    /// All effective `mirroredBoots.*.devices`, including `nodev`. Keep the
+    /// exact paths so a build cannot substitute a different alias.
+    pub grub_devices: Vec<String>,
     /// `boot.loader.efi.canTouchEfiVariables`: writes boot entries into the
     /// firmware's variables. lanzaboote doesn't, whatever this says.
     pub efi_variables: bool,
@@ -341,6 +345,8 @@ impl Facts {
             "disks or disko settings"
         } else if self.system != planned.system {
             "platform"
+        } else if self.boot.grub_devices != planned.boot.grub_devices {
+            "GRUB devices"
         } else if self.boot != planned.boot {
             "boot loader"
         } else if self.ssh != planned.ssh {
@@ -358,6 +364,14 @@ impl Facts {
 }
 
 impl Boot {
+    /// Whole disks GRUB will write boot sectors to, even on a dual EFI/BIOS install.
+    pub fn grub_targets(&self) -> impl Iterator<Item = &str> {
+        self.grub_devices
+            .iter()
+            .map(String::as_str)
+            .filter(|device| self.grub && *device != "nodev")
+    }
+
     /// Whether the install makes and stages the Secure Boot keys, rather
     /// than the first boot.
     pub fn stages_keys(&self, prepare: PrepareKeys) -> bool {

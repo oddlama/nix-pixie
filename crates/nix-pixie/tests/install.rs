@@ -126,15 +126,16 @@ async fn unseen_or_changed_pins_are_never_overwritten() {
     }
 }
 
-#[test]
-fn every_build_must_match_the_planned_disks_after_pinning() {
-    use nix_pixie::install::planned_facts;
-    use nix_pixie::plan::Choice;
-    use nix_pixie::system::{Boot, Disko, DiskoDisk, Encryption, Facts, Ssh};
-    let disk = |device: &str| DiskoDisk {
+fn disk(device: &str) -> nix_pixie::system::DiskoDisk {
+    nix_pixie::system::DiskoDisk {
         device: Some(device.into()),
         part_labels: vec![],
-    };
+    }
+}
+
+fn pinning() -> (nix_pixie::system::Facts, [nix_pixie::plan::Choice; 2]) {
+    use nix_pixie::plan::Choice;
+    use nix_pixie::system::{Boot, Disko, Encryption, Facts, Ssh};
     let facts = Facts {
         system: "x86_64-linux".into(),
         disko: Some(Disko {
@@ -148,7 +149,16 @@ fn every_build_must_match_the_planned_disks_after_pinning() {
             by_pixie_links: true,
             encryption: Encryption::default(),
         }),
-        boot: Boot::default(),
+        boot: Boot {
+            grub: true,
+            grub_devices: args(&[
+                "/dev/disk/by-pixie/main",
+                "nodev",
+                "/dev/disk/by-id/nvme-data",
+                "/dev/disk/by-id/wwn-data",
+            ]),
+            ..Boot::default()
+        },
         ssh: Ssh {
             enable: true,
             ports: vec![22],
@@ -169,6 +179,12 @@ fn every_build_must_match_the_planned_disks_after_pinning() {
         pin: Some(format!("/dev/disk/by-id/nvme-{role}")),
         link: false,
     });
+    (facts, choices)
+}
+
+#[test]
+fn every_build_must_match_the_planned_disks_after_pinning() {
+    let (facts, choices) = pinning();
     let planned = planned_facts(&facts, &choices);
     let disks = &planned.disko.as_ref().unwrap().disks;
     // Recorded before the first build: what a rebuild evaluates to.
@@ -210,4 +226,47 @@ fn every_build_must_match_the_planned_disks_after_pinning() {
     let mut actual = planned.clone();
     actual.mounts.clear();
     assert!(actual.check_plan(&planned, "web1").is_err());
+}
+
+#[test]
+fn grub_follows_exact_pin_replacements_but_no_other_changes_at_build_time() {
+    let (facts, mut choices) = pinning();
+    let planned = planned_facts(&facts, &choices);
+    assert_eq!(
+        planned.boot.grub_devices,
+        [
+            "/dev/disk/by-id/nvme-main",
+            "nodev",
+            "/dev/disk/by-id/nvme-data",
+            "/dev/disk/by-id/wwn-data",
+        ]
+    );
+    for path in [
+        "/dev/disk/by-pixie/main",
+        "/dev/disk/by-id/other",
+        "/dev/vdc",
+    ] {
+        let mut actual = planned.clone();
+        actual.boot.grub_devices[0] = path.into();
+        let error = actual.check_plan(&planned, "web1").unwrap_err();
+        assert!(error.to_string().contains("GRUB devices changed"));
+    }
+    let mut extra = planned.clone();
+    extra.boot.grub_devices.push("/dev/vdc".into());
+    assert!(extra.check_plan(&planned, "web1").is_err());
+
+    // Swap two pins in a single pass. An independent alias is not a pin.
+    let [main, data] = &mut choices;
+    std::mem::swap(&mut main.disk, &mut data.disk);
+    std::mem::swap(&mut main.pin, &mut data.pin);
+    let swapped = planned_facts(&planned, &choices);
+    assert_eq!(
+        swapped.boot.grub_devices,
+        [
+            "/dev/disk/by-id/nvme-data",
+            "nodev",
+            "/dev/disk/by-id/nvme-main",
+            "/dev/disk/by-id/wwn-data",
+        ]
+    );
 }

@@ -120,8 +120,9 @@ pub fn check_staging(
 /// firmware, judged by how the target booted the installer.
 pub fn check_boot(boot: &Boot, firmware: &Firmware, configuration: &str) -> Result<()> {
     let who = format!("nixosConfigurations.{configuration}");
+    let grub_bios = boot.grub_targets().next().is_some();
     if firmware.uefi {
-        if boot.grub && boot.grub_bios && !boot.grub_efi && !boot.systemd_boot && !boot.lanzaboote {
+        if grub_bios && !boot.grub_efi && !boot.systemd_boot && !boot.lanzaboote {
             bail!(
                 "{who} installs GRUB for BIOS only, but the target booted the installer with UEFI: \
                  it would only boot with legacy boot (CSM) enabled. Boot the installer in legacy \
@@ -154,7 +155,7 @@ pub fn check_boot(boot: &Boot, firmware: &Firmware, configuration: &str) -> Resu
     if boot.lanzaboote {
         bail!("{who} uses lanzaboote, which needs UEFI, but {bios}");
     }
-    if boot.grub && boot.grub_efi && !boot.grub_bios {
+    if boot.grub && boot.grub_efi && !grub_bios {
         bail!("{who} installs GRUB for EFI only, but {bios}");
     }
     if boot.efi_variables {

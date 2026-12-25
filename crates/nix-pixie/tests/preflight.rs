@@ -27,7 +27,7 @@ fn grub(efi: bool, bios: bool) -> Boot {
     Boot {
         grub: true,
         grub_efi: efi,
-        grub_bios: bios,
+        grub_devices: vec![if bios { "/dev/vdb" } else { "nodev" }.into()],
         ..Boot::default()
     }
 }

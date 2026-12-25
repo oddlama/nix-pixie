@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::disko::is_plain_name;
 use crate::net::sanitise;
-use crate::system::Disko;
+use crate::system::{Boot, Disko};
 
 const BY_ID: &str = "/dev/disk/by-id/";
 const BY_PIXIE: &str = "/dev/disk/by-pixie/";
@@ -210,6 +210,28 @@ fn find_device<'a>(disks: &'a [Disk], device: &str) -> Result<&'a Disk> {
     let found = matching.next().context("which is not on this target")?;
     anyhow::ensure!(matching.next().is_none(), "{device} matches several disks");
     Ok(found)
+}
+
+/// GRUB can name disks independently of disko. Check the planned paths
+/// after pinning against the entire inventory, not just the selected disks:
+/// even a by-id alias must resolve unambiguously. Only actual role links
+/// will exist on the installer, not every disko disk's name.
+pub fn check_grub_devices(boot: &Boot, choices: &[Choice], present: &[Disk]) -> Result<()> {
+    for device in boot.grub_targets() {
+        let chosen = if let Some(role) = device.strip_prefix(BY_PIXIE) {
+            choices.iter().any(|c| c.link && c.role == role)
+        } else {
+            let disk = find_device(present, device)
+                .with_context(|| format!("GRUB would write to {device}"))?;
+            choices.iter().any(|c| c.disk == disk.name)
+        };
+        anyhow::ensure!(
+            chosen,
+            "GRUB would write to {device}, which is not one of the chosen disks. \
+             Check boot.loader.grub.devices and boot.loader.grub.mirroredBoots"
+        );
+    }
+    Ok(())
 }
 
 /// The disk the operator means by `spec`: a kernel name (`nvme0n1`,
