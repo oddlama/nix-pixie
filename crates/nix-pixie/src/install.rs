@@ -132,7 +132,7 @@ pub async fn install(args: InstallArgs) -> Result<()> {
     let programs = if let Some(name) = &args.machine {
         let machine = machine(&metadata, &args.flake, name)?;
         ui::steps(step_list(&args, Known::machine(machine)));
-        let programs = check_machine(&args, name, machine, &requested).await?;
+        let programs = check_machine(&args, name, machine, &requested, &roots).await?;
         step.done(format!("machine {name}"));
         Some(programs)
     } else {
@@ -328,6 +328,7 @@ async fn check_machine(
     name: &str,
     machine: &Machine,
     requested: &BTreeMap<String, String>,
+    roots: &BuildRoots,
 ) -> Result<BTreeMap<String, PathBuf>> {
     preflight::check_machine(name, machine, args.boot_check.unwrap_or(machine.boot_check))?;
     if machine.disks.file.is_some() {
@@ -341,7 +342,7 @@ async fn check_machine(
     if !machine.hooks.is_empty() {
         ui::progress("building the hooks");
     }
-    hooks::resolve(&args.flake, &machine.hooks).await
+    hooks::resolve(&args.flake, &machine.hooks, roots).await
 }
 
 async fn precheck_configuration(
@@ -853,7 +854,7 @@ async fn prepare(
     ui::steps(step_list(args, Known::machine(machine)));
     let programs = match programs {
         Some(checked) => checked,
-        None => check_machine(args, &name, machine, &requested).await?,
+        None => check_machine(args, &name, machine, &requested, roots).await?,
     };
     let target = serde_json::json!({
         "id": link.target().to_string(),
@@ -1168,6 +1169,7 @@ async fn apply(link: &Link, peer: &Peer, args: &InstallArgs, plan: Plan) -> Resu
         uefi,
         macs,
     } = plan;
+    hooks.check_pending(&mounts, &configuration)?;
     confirm_erase(&disks, &choices, args.yes, args.wipe).await?;
     let key_paths: Vec<String> = key_files.iter().map(|k| k.path.clone()).collect();
     format_disks(link, &choices, &disko, &built.disko_script, key_files).await?;

@@ -299,10 +299,11 @@ async fn evaluate(installable: String, names: Vec<String>) -> Result<(Vec<String
 /// Resolves each hook to its program and builds them, so a broken hook
 /// fails before anything happens. Done once: running a hook later costs no
 /// evaluation, and a hook that changes the repository can't change what
-/// the others run.
+/// the others run. Keep `roots` alive through the last hook.
 pub async fn resolve(
     flake: &str,
     hooks: &BTreeMap<String, Hook>,
+    roots: &crate::roots::BuildRoots,
 ) -> Result<BTreeMap<String, PathBuf>> {
     // `nix eval` takes one installable. Leave attribute lookup (including
     // system-specific prefixes) to Nix, with at most two evaluators at once.
@@ -330,7 +331,11 @@ pub async fn resolve(
         return Ok(programs);
     }
     let mut command = nix::command();
-    command.args(["build", "--no-link"]).args(builds);
+    command
+        .args(["build", "--out-link"])
+        .arg(roots.link())
+        .args(builds)
+        .kill_on_drop(true);
     let built = nixlog::run(command)
         .await
         .context("running `nix build` for the hooks")?;
