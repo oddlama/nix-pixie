@@ -21,7 +21,14 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
-      ../crates
+      # The nci checks build and run the test suites separately. Changes
+      # to those fixtures needn't rebuild every installer and test VM.
+      (lib.fileset.difference ../crates (
+        lib.fileset.unions [
+          ../crates/nix-pixie/tests
+          ../crates/nix-pixie-proto/tests
+        ]
+      ))
     ];
   };
   cargoLock = {
