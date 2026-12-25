@@ -242,10 +242,9 @@ between are:
   skipping what already arrived. A `target exec` whose output was lost fails
   explicitly, even if the program itself succeeded. Check its side effects
   before rerunning a hook. Stopping the controller ends the session rather
-  than saving it for another controller process. If the agent logs `failed to
-  rebind transports` followed by `socket closed`, it may no longer be listening.
-  Check that no installation work is still running before restarting the agent
-  and pairing again.
+  than saving it for another controller process. If a network change leaves
+  the UDP control socket closed, the agent tries to reclaim its original port
+  while waiting for the controller. It can't take the port from another process.
 - **Just looking:** `nix-pixie controller pair --code …` prints the inventory
   without installing. Approval also synchronizes the target's clock. With
   `--flake`, a selected machine's facter policy applies, including writing a
@@ -377,15 +376,24 @@ installer's own USB stick, aren't offered. The exception is an exact match for
 a disk and mounts left by a successful disko run during this installer boot.
 After a partially failed disko run, unmount the leftovers or reboot the installer.
 
+**GRUB also writes to disks.** Every disk named by `boot.loader.grub.devices`
+including those in `boot.loader.grub.mirroredBoots` must be among the selected
+installation disks. Check for stale GRUB settings when reusing a configuration.
+`nodev` doesn't name a disk and is allowed. The agent checks disk identity and
+role links again before installing the boot loader.
+
 The agent needs Linux disk sequence numbers and an `lsblk` that reports
 `DISK-SEQ` (included in the installer). It compares the paired disk identity,
 size, partitions, filesystem signatures and mounts again just before formatting.
 **Empty means no recognised layout or signatures**, not that every byte is zero.
 Don't rely on this check to protect raw data. Don't hot-swap media during an install.
 
-nix-pixie only ever writes data files you declared (`disks.json`, the host key,
-a facter report) to your repository and runs `git add` on them. It never
-commits.
+nix-pixie writes the declared data files (disk pins, public host key and
+facter report) and any encrypted hook outputs into the checkout. It runs
+`git add` on the individual paths, never `git commit`. Use real directories
+and files, not symlinks. Repository writes need Linux `openat2` and `/proc`.
+Treat hooks and the checkout as trusted: hooks run as your user, and arbitrary
+NixOS activation scripts are not constrained by the disk plan.
 
 ### Host keys
 
@@ -875,7 +883,7 @@ nix fmt
 # Run the unit tests and clippy
 cargo test --workspace
 cargo clippy --workspace --all-targets
-# Run a single NixOS VM test, or all checks (takes about half an hour)
+# Run a single NixOS VM test, or all checks (allow time for VM builds)
 checks '^vm-relay$'
 checks
 ```

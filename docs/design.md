@@ -225,8 +225,16 @@ flake evaluation, hooks and secret decryption running as root.
     0.19.3, `SocketState::rebind` closes the old socket before binding and
     leaves it closed on error. `UdpSocket::rebind` propagates that error
     before waking the waiters and doesn't set the broken flag that triggers
-    `maybe_rebind`. Reconnecting to the same port can't help while the agent
-    has no socket. A fix needs to restore the listener, not extend the timeout.
+    `maybe_rebind`. With no relays the QUIC driver can even exit entirely.
+    While waiting for a pairing or resume, the agent checks the original
+    bindings every five seconds. Only an exclusive bind succeeding on the
+    exact socket address triggers a replacement IP listener, using the same
+    endpoint identity without a second relay registration. The listeners
+    share one pairing budget, resume queue and request history. The controller
+    can instead redial from a new ephemeral port with its original identity
+    and relay settings. `checks.vm-rebind` forces `EADDRINUSE` on both ends
+    during a facter request and checks that facter runs once, the reply is
+    delivered and the next pairing works.
   - **Router advertisements keep the profile up.** One RA completes the
     profile's IPv6 setup (`ipv4.may-fail` is on by default), and the device
     stays activated without DHCP. So the installer (`nixosModules.installer`)
@@ -831,6 +839,13 @@ evaluates each disk's `device` (unset ones as `null`) and classifies it:
   `checks.vm-disko` hit exactly that before the check existed. The agent
   repeats the check right before disko, in case a disk was attached since
   the inventory.
+- GRUB can write to whole disks independently of disko. Check all effective
+  `boot.loader.grub.mirroredBoots.*.devices` (including `grub.devices`)
+  against the chosen disks, ignoring only `nodev`. The plan keeps the exact
+  paths, adjusted for pin replacements. Even a change to GRUB alone after
+  disk selection must fail before erasure. After copying the system, the
+  agent rechecks the approved disk identities, by-id aliases and role links
+  before allowing `nixos-install`.
 - Pinned mode records the most descriptive by-id name (model and serial)
   over opaque ones (`wwn-`, `nvme-eui.`). A disk without any by-id name
   can't be pinned; use agnostic mode.
@@ -930,8 +945,11 @@ ID and reports the reason.
 
 ### Writing to the repo
 
-- pixie writes only to paths declared in config (data files, never `.nix`).
-- It runs `git add` on them, because flakes ignore untracked files.
+- Pins, public keys, reports and encrypted hook outputs use checkout-relative
+  paths without symlinks or `.git` components. `openat2` pins existing files;
+  directory descriptors anchor temporary files, atomic publication and cleanup.
+  `git add` uses literal pathspecs, because flakes ignore untracked files.
+  This handles concurrent writers, not hostile code running as the same user.
 - It **never commits**, but does not roll back these writes on failure or refusal.
 
 ## 6. Hooks
@@ -1277,7 +1295,9 @@ NixOS VM tests are the backbone. They cover:
 - a target with no open ports on another network, found at a relay and
   installed through it, then again over a direct path with the host key
   check (done: `checks.vm-relay`, with nixpkgs' `iroh-relay` in a VM)
-- pinned and agnostic disks (done: `checks.vm-disko`)
+- pinned and agnostic disks, and refusal of unplanned disko or GRUB writes
+  (`checks.vm-disko` and `checks.vm-preflight`)
+- control socket recovery after a failed UDP rebind (`checks.vm-rebind`)
 - each disk layout installed and booted from its own disks, with the host
   key check (done: `checks.vm-install-<layout>`, layouts in
   `nix/tests/layouts.nix`, BIOS GRUB)
@@ -1294,8 +1314,8 @@ Running them: `checks [PATTERN]` in the devshell builds the matching checks
 `JOBS` at a time (default 2). Evaluating a VM test takes about 1.4 GiB, and
 `nix flake check` evaluates all of them in one process, which needs more
 memory than a busy machine has; `checks` evaluates each on its own first.
-A layout test takes 2 to 4 minutes and about 3 GiB while it runs; all
-twenty-eight checks take about 30 minutes with `JOBS=2`. The install tests fail
+A layout test takes several minutes and about 3 GiB while it runs, depending
+on the machine and cache state. The install tests fail
 as soon as the install fails instead of waiting out their timeouts.
 
 On a machine that is busy with other things, use `JOBS=1`. NixOS test VMs run
